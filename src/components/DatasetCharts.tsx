@@ -260,7 +260,7 @@ export function GlobalShapBarChart({ features, attackOnly, recordCount }: Global
             Global Feature Importance — Mean(|SHAP|)
           </div>
           <p className="font-mono text-xs text-black/75 mt-1 tabular-nums">
-            AGGREGATED ACROSS {recordCount} {attackOnly ? 'ATTACK-ONLY' : 'TOTAL'} FLOWS
+            AGGREGATED ACROSS {recordCount.toLocaleString()} {attackOnly ? 'ATTACK-ONLY' : 'TOTAL'} FLOWS
           </p>
         </div>
         <span

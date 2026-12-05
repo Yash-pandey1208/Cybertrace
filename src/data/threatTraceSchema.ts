@@ -538,7 +538,146 @@ export function generateSampleCsv(): string {
   return [header, ...rows].join('\n');
 }
 
-export function parseCsvFlows(csvText: string): { flows: FlowRecord[]; matchedColumns: number; missingColumns: string[] } {
+export interface CsvStageResult {
+  fileName: string;
+  fileSizeBytes: number;
+  totalRows: number;
+  matchedColumns: number;
+  missingColumns: string[];
+}
+
+export interface StreamProgress {
+  processedRows: number;
+  totalRows: number;
+  percent: number;
+}
+
+const STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks for smooth 400k+ row processing
+
+function yieldToMain(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function buildHeaderIndexMap(headerLine: string): {
+  headerIndexMap: Map<string, number>;
+  colIndices: number[];
+  matchedColumns: number;
+  missingColumns: string[];
+} {
+  const rawHeaders = headerLine.split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
+  const headerIndexMap = new Map<string, number>();
+  rawHeaders.forEach((h, idx) => {
+    if (!headerIndexMap.has(h)) headerIndexMap.set(h, idx);
+    const lower = h.toLowerCase();
+    if (!headerIndexMap.has(lower)) headerIndexMap.set(lower, idx);
+  });
+
+  const missingColumns: string[] = [];
+  let matchedColumns = 0;
+  const colIndices: number[] = new Array(FEATURE_COLUMNS.length).fill(-1);
+
+  for (let c = 0; c < FEATURE_COLUMNS.length; c++) {
+    const col = FEATURE_COLUMNS[c];
+    const idx = headerIndexMap.get(col) ?? headerIndexMap.get(col.toLowerCase());
+    if (idx !== undefined) {
+      colIndices[c] = idx;
+      matchedColumns += 1;
+    } else {
+      missingColumns.push(col);
+    }
+  }
+
+  return { headerIndexMap, colIndices, matchedColumns, missingColumns };
+}
+
+/**
+ * Streams an arbitrarily large CSV file (400,000+ rows) in 4 MB chunks to validate
+ * headers and count exact total rows without loading all rows into memory at once.
+ */
+export async function stageCsvFile(
+  file: File,
+  onProgress?: (progress: StreamProgress) => void
+): Promise<CsvStageResult> {
+  const decoder = new TextDecoder('utf-8');
+  let offset = 0;
+  let leftover = '';
+  let headerParsed = false;
+  let matchedColumns = 0;
+  let missingColumns: string[] = [];
+  let totalRows = 0;
+
+  while (offset < file.size) {
+    const end = Math.min(offset + STREAM_CHUNK_BYTES, file.size);
+    const buffer = await file.slice(offset, end).arrayBuffer();
+    const isLast = end >= file.size;
+    const chunkText = leftover + decoder.decode(buffer, { stream: !isLast });
+
+    let lineStart = 0;
+    let nlIndex = chunkText.indexOf('\n', lineStart);
+    while (nlIndex !== -1) {
+      const rawLine = chunkText.slice(lineStart, nlIndex);
+      const trimmed = rawLine.trim();
+      if (trimmed.length > 0) {
+        if (!headerParsed) {
+          const parsedHeader = buildHeaderIndexMap(trimmed);
+          matchedColumns = parsedHeader.matchedColumns;
+          missingColumns = parsedHeader.missingColumns;
+          if (matchedColumns < 5) {
+            throw new Error(
+              `Only ${matchedColumns} of 65 CICIDS2017 feature columns were recognized. Verify your CSV header names match feature_columns.json.`
+            );
+          }
+          headerParsed = true;
+        } else {
+          totalRows += 1;
+        }
+      }
+      lineStart = nlIndex + 1;
+      nlIndex = chunkText.indexOf('\n', lineStart);
+    }
+
+    leftover = chunkText.slice(lineStart);
+    offset = end;
+
+    if (onProgress) {
+      onProgress({
+        processedRows: totalRows,
+        totalRows,
+        percent: file.size > 0 ? Math.min(99, Math.round((offset / file.size) * 100)) : 100,
+      });
+    }
+    await yieldToMain();
+  }
+
+  if (leftover.trim().length > 0) {
+    if (!headerParsed) {
+      throw new Error('CSV must include a header row and at least one network flow data row.');
+    }
+    totalRows += 1;
+  }
+
+  if (!headerParsed || totalRows === 0) {
+    throw new Error('CSV must include a header row and at least one network flow data row.');
+  }
+
+  if (onProgress) {
+    onProgress({ processedRows: totalRows, totalRows, percent: 100 });
+  }
+
+  return {
+    fileName: file.name,
+    fileSizeBytes: file.size,
+    totalRows,
+    matchedColumns,
+    missingColumns,
+  };
+}
+
+export function parseCsvFlows(csvText: string): {
+  flows: FlowRecord[];
+  matchedColumns: number;
+  missingColumns: string[];
+} {
   const lines = csvText
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -548,22 +687,7 @@ export function parseCsvFlows(csvText: string): { flows: FlowRecord[]; matchedCo
     throw new Error('CSV must include a header row and at least one network flow data row.');
   }
 
-  const rawHeaders = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
-  const headerIndexMap = new Map<string, number>();
-  rawHeaders.forEach((h, idx) => {
-    headerIndexMap.set(h, idx);
-    headerIndexMap.set(h.toLowerCase(), idx);
-  });
-
-  const missingColumns: string[] = [];
-  let matchedColumns = 0;
-  for (const col of FEATURE_COLUMNS) {
-    if (headerIndexMap.has(col) || headerIndexMap.has(col.toLowerCase())) {
-      matchedColumns += 1;
-    } else {
-      missingColumns.push(col);
-    }
-  }
+  const { colIndices, matchedColumns, missingColumns } = buildHeaderIndexMap(lines[0]);
 
   if (matchedColumns < 5) {
     throw new Error(
@@ -572,16 +696,16 @@ export function parseCsvFlows(csvText: string): { flows: FlowRecord[]; matchedCo
   }
 
   const flows: FlowRecord[] = [];
-  for (let i = 1; i < Math.min(lines.length, 201); i++) {
+  for (let i = 1; i < lines.length; i++) {
     const cells = lines[i].split(',');
     const features: Record<string, number> = {};
-    for (const col of FEATURE_COLUMNS) {
-      const idx = headerIndexMap.get(col) ?? headerIndexMap.get(col.toLowerCase());
-      if (idx !== undefined && idx < cells.length) {
+    for (let c = 0; c < FEATURE_COLUMNS.length; c++) {
+      const idx = colIndices[c];
+      if (idx !== -1 && idx < cells.length) {
         const parsed = Number(cells[idx].trim());
-        features[col] = Number.isFinite(parsed) ? parsed : 0;
+        features[FEATURE_COLUMNS[c]] = Number.isFinite(parsed) ? parsed : 0;
       } else {
-        features[col] = 0;
+        features[FEATURE_COLUMNS[c]] = 0;
       }
     }
     flows.push({
@@ -593,10 +717,207 @@ export function parseCsvFlows(csvText: string): { flows: FlowRecord[]; matchedCo
   return { flows, matchedColumns, missingColumns };
 }
 
+const MODEL_SHAP_FEATURES = [
+  'Bwd Packet Length Std',
+  'Flow Packets/s',
+  'Init_Win_bytes_forward',
+  'Destination Port',
+  'Packet Length Variance',
+  'Flow Duration',
+  'Down/Up Ratio',
+  'Total Fwd Packets',
+  'Bwd Packet Length Max',
+  'Flow Bytes/s',
+  'Idle Mean',
+  'Subflow Fwd Bytes',
+  'RST Flag Count',
+  'Init_Win_bytes_backward',
+  'Fwd Packet Length Mean',
+  'Flow IAT Max',
+  'Packet Length Mean',
+  'PSH Flag Count',
+  'FIN Flag Count',
+] as const;
+
+interface FastEvalOutput {
+  isAttack: boolean;
+  attackProb: number;
+  threatCategory: string | null;
+  threatConfidence: number | null;
+  shapValues: number[];
+}
+
+/**
+ * Zero-allocation fast evaluator matching runLocalCascadeSimulation exactly,
+ * capable of classifying 400,000+ rows smoothly inside browser memory limits.
+ */
+function evaluateFeaturesFast(
+  port: number,
+  duration: number,
+  fwdPkts: number,
+  bwdPkts: number,
+  flowPktsSec: number,
+  flowBytesSec: number,
+  bwdPktMax: number,
+  bwdPktStd: number,
+  pktLenMean: number,
+  pktLenVar: number,
+  initWinFwd: number,
+  initWinBwd: number,
+  rstFlags: number,
+  pshFlags: number,
+  finFlags: number,
+  downUp: number,
+  flowIatMax: number,
+  idleMean: number,
+  fwdLenMean: number,
+  subflowFwd: number,
+  shapOut: number[]
+): FastEvalOutput {
+  const isPortScanSig = flowPktsSec > 5000 && pktLenMean < 30 && duration < 5000;
+  const isSshBruteSig = port === 22 && fwdPkts > 40;
+  const isDosHulkSig = idleMean > 20000000 || flowIatMax > 50000000;
+  const isDdosSig =
+    !isPortScanSig && !isDosHulkSig && (flowBytesSec > 100000 || (port === 80 && fwdPkts > 50));
+
+  shapOut[0] = isDdosSig
+    ? 2.68
+    : isDosHulkSig
+      ? 1.94
+      : bwdPktStd > 1200
+        ? 1.72
+        : bwdPktStd < 250
+          ? -1.42
+          : 0.16;
+  shapOut[1] = isPortScanSig ? 3.18 : isDdosSig ? 1.84 : flowPktsSec > 400 ? 1.45 : -1.18;
+  shapOut[2] = isDdosSig
+    ? 2.12
+    : isPortScanSig
+      ? 1.65
+      : initWinFwd > 0 && initWinFwd <= 1024
+        ? 1.54
+        : initWinFwd >= 8192
+          ? -1.68
+          : 0.22;
+  shapOut[3] = isSshBruteSig
+    ? 2.94
+    : port === 443
+      ? -2.15
+      : port === 53
+        ? -2.42
+        : port === 8080
+          ? 1.48
+          : port === 80 && flowBytesSec > 100000
+            ? 1.12
+            : 0.38;
+  shapOut[4] = isDosHulkSig
+    ? 2.52
+    : isDdosSig
+      ? 1.76
+      : pktLenVar > 500000
+        ? 1.48
+        : pktLenVar < 60000
+          ? -1.24
+          : 0.35;
+  shapOut[5] = isPortScanSig
+    ? 2.46
+    : isDosHulkSig
+      ? 2.18
+      : duration > 0 && duration < 500
+        ? 1.34
+        : -0.94;
+  shapOut[6] = isDdosSig
+    ? 1.92
+    : isSshBruteSig
+      ? 1.74
+      : downUp < 0.15
+        ? 1.29
+        : downUp >= 1.5
+          ? -1.86
+          : downUp >= 0.9
+            ? -1.14
+            : 0.12;
+  shapOut[7] = isSshBruteSig
+    ? 2.48
+    : isDdosSig
+      ? 1.62
+      : fwdPkts <= 2 && duration < 500
+        ? 1.12
+        : -0.68;
+  shapOut[8] = isDosHulkSig ? 2.34 : isDdosSig ? 1.88 : bwdPktMax < 20 ? 1.05 : -0.82;
+  shapOut[9] = isDdosSig ? 2.24 : isPortScanSig ? 1.38 : flowBytesSec < 5000 ? -1.06 : 0.42;
+  shapOut[10] = isDosHulkSig ? 2.86 : idleMean > 50000000 ? 1.42 : -0.41;
+  shapOut[11] = isSshBruteSig
+    ? 2.26
+    : subflowFwd > 100000
+      ? 1.18
+      : subflowFwd < 10
+        ? 1.24
+        : -0.57;
+  shapOut[12] = isPortScanSig ? 1.96 : rstFlags >= 1 ? 0.88 : -0.34;
+  shapOut[13] = isPortScanSig
+    ? 1.78
+    : initWinBwd === 0
+      ? 0.94
+      : initWinBwd <= 300
+        ? 1.16
+        : -1.32;
+  shapOut[14] = isSshBruteSig ? 1.82 : fwdLenMean < 10 ? 1.44 : -0.52;
+  shapOut[15] = isDosHulkSig ? 2.41 : flowIatMax > 50000000 ? 1.09 : -0.46;
+  shapOut[16] = isPortScanSig ? 2.08 : isSshBruteSig ? 1.46 : pktLenMean < 15 ? 0.95 : -0.44;
+  shapOut[17] = pshFlags >= 1 && bwdPkts < 5 ? 0.64 : -0.28;
+  shapOut[18] = isDosHulkSig ? 1.14 : finFlags >= 1 && port === 443 ? -0.92 : -0.15;
+
+  let totalLogOdds = -1.65;
+  for (let k = 0; k < 19; k++) {
+    totalLogOdds += shapOut[k];
+  }
+
+  const rawProb = 1 / (1 + Math.exp(-totalLogOdds));
+  const clampedAttackProb = Math.min(0.9994, Math.max(0.0006, rawProb));
+  const isAttack = clampedAttackProb >= 0.5;
+
+  let threatCategory: string | null = null;
+  let threatConfidence: number | null = null;
+
+  if (isAttack) {
+    if (isPortScanSig) {
+      threatCategory = 'PortScan';
+      threatConfidence = 0.9791;
+    } else if (isSshBruteSig) {
+      threatCategory = 'SSH-Patator';
+      threatConfidence = 0.9824;
+    } else if (port === 21 && fwdPkts > 25) {
+      threatCategory = 'FTP-Patator';
+      threatConfidence = 0.9765;
+    } else if (isDosHulkSig) {
+      threatCategory = 'DoS Hulk';
+      threatConfidence = 0.9718;
+    } else if (flowBytesSec > 100000 || fwdPkts > 50) {
+      threatCategory = 'DDoS';
+      threatConfidence = 0.9682;
+    } else if (port === 80 || port === 8080) {
+      threatCategory = 'Web Attack - Sql Injection';
+      threatConfidence = 0.854;
+    } else {
+      threatCategory = 'Bot';
+      threatConfidence = 0.896;
+    }
+  }
+
+  return {
+    isAttack,
+    attackProb: Number(clampedAttackProb.toFixed(5)),
+    threatCategory,
+    threatConfidence,
+    shapValues: shapOut,
+  };
+}
+
 /**
  * Deterministic browser-side inference simulator replicating the exact FastAPI
  * two-stage cascade (Binary -> conditional Multiclass -> TreeSHAP attributions)
- * for instant offline testing when no remote FastAPI server URL is configured.
+ * for instant offline testing.
  */
 export function runLocalCascadeSimulation(features: Record<string, number>): PredictionResult {
   const t0 = performance.now();
@@ -622,123 +943,64 @@ export function runLocalCascadeSimulation(features: Record<string, number>): Pre
   const fwdLenMean = features['Fwd Packet Length Mean'] ?? 0;
   const subflowFwd = features['Subflow Fwd Bytes'] ?? 0;
 
-  // Feature-level log-odds contributions tuned to CICIDS2017 XGBoost split gains
-  // Produces distinct per-flow SHAP profiles for Benign, DDoS, PortScan, SSH-Patator, DoS Hulk, etc.
-  const isPortScanSig = flowPktsSec > 5000 && pktLenMean < 30 && duration < 5000;
-  const isSshBruteSig = port === 22 && fwdPkts > 40;
-  const isDosHulkSig = idleMean > 20000000 || flowIatMax > 50000000;
-  const isDdosSig = !isPortScanSig && !isDosHulkSig && (flowBytesSec > 100000 || (port === 80 && fwdPkts > 50));
+  const shapVals = new Array<number>(19).fill(0);
+  const fast = evaluateFeaturesFast(
+    port,
+    duration,
+    fwdPkts,
+    bwdPkts,
+    flowPktsSec,
+    flowBytesSec,
+    bwdPktMax,
+    bwdPktStd,
+    pktLenMean,
+    pktLenVar,
+    initWinFwd,
+    initWinBwd,
+    rstFlags,
+    pshFlags,
+    finFlags,
+    downUp,
+    flowIatMax,
+    idleMean,
+    fwdLenMean,
+    subflowFwd,
+    shapVals
+  );
 
-  const rawContributions: Array<{ feature: string; value: number; shap: number }> = [
-    {
-      feature: 'Bwd Packet Length Std',
-      value: bwdPktStd,
-      shap: isDdosSig ? 2.68 : isDosHulkSig ? 1.94 : bwdPktStd > 1200 ? 1.72 : bwdPktStd < 250 ? -1.42 : 0.16,
-    },
-    {
-      feature: 'Flow Packets/s',
-      value: flowPktsSec,
-      shap: isPortScanSig ? 3.18 : isDdosSig ? 1.84 : flowPktsSec > 400 ? 1.45 : -1.18,
-    },
-    {
-      feature: 'Init_Win_bytes_forward',
-      value: initWinFwd,
-      shap: isDdosSig ? 2.12 : isPortScanSig ? 1.65 : initWinFwd > 0 && initWinFwd <= 1024 ? 1.54 : initWinFwd >= 8192 ? -1.68 : 0.22,
-    },
-    {
-      feature: 'Destination Port',
-      value: port,
-      shap: isSshBruteSig ? 2.94 : port === 443 ? -2.15 : port === 53 ? -2.42 : port === 8080 ? 1.48 : port === 80 && flowBytesSec > 100000 ? 1.12 : 0.38,
-    },
-    {
-      feature: 'Packet Length Variance',
-      value: pktLenVar,
-      shap: isDosHulkSig ? 2.52 : isDdosSig ? 1.76 : pktLenVar > 500000 ? 1.48 : pktLenVar < 60000 ? -1.24 : 0.35,
-    },
-    {
-      feature: 'Flow Duration',
-      value: duration,
-      shap: isPortScanSig ? 2.46 : isDosHulkSig ? 2.18 : duration > 0 && duration < 500 ? 1.34 : -0.94,
-    },
-    {
-      feature: 'Down/Up Ratio',
-      value: downUp,
-      shap: isDdosSig ? 1.92 : isSshBruteSig ? 1.74 : downUp < 0.15 ? 1.29 : downUp >= 1.5 ? -1.86 : downUp >= 0.9 ? -1.14 : 0.12,
-    },
-    {
-      feature: 'Total Fwd Packets',
-      value: fwdPkts,
-      shap: isSshBruteSig ? 2.48 : isDdosSig ? 1.62 : fwdPkts <= 2 && duration < 500 ? 1.12 : -0.68,
-    },
-    {
-      feature: 'Bwd Packet Length Max',
-      value: bwdPktMax,
-      shap: isDosHulkSig ? 2.34 : isDdosSig ? 1.88 : bwdPktMax < 20 ? 1.05 : -0.82,
-    },
-    {
-      feature: 'Flow Bytes/s',
-      value: flowBytesSec,
-      shap: isDdosSig ? 2.24 : isPortScanSig ? 1.38 : flowBytesSec < 5000 ? -1.06 : 0.42,
-    },
-    {
-      feature: 'Idle Mean',
-      value: idleMean,
-      shap: isDosHulkSig ? 2.86 : idleMean > 50000000 ? 1.42 : -0.41,
-    },
-    {
-      feature: 'Subflow Fwd Bytes',
-      value: subflowFwd,
-      shap: isSshBruteSig ? 2.26 : subflowFwd > 100000 ? 1.18 : subflowFwd < 10 ? 1.24 : -0.57,
-    },
-    {
-      feature: 'RST Flag Count',
-      value: rstFlags,
-      shap: isPortScanSig ? 1.96 : rstFlags >= 1 ? 0.88 : -0.34,
-    },
-    {
-      feature: 'Init_Win_bytes_backward',
-      value: initWinBwd,
-      shap: isPortScanSig ? 1.78 : initWinBwd === 0 ? 0.94 : initWinBwd <= 300 ? 1.16 : -1.32,
-    },
-    {
-      feature: 'Fwd Packet Length Mean',
-      value: fwdLenMean,
-      shap: isSshBruteSig ? 1.82 : fwdLenMean < 10 ? 1.44 : -0.52,
-    },
-    {
-      feature: 'Flow IAT Max',
-      value: flowIatMax,
-      shap: isDosHulkSig ? 2.41 : flowIatMax > 50000000 ? 1.09 : -0.46,
-    },
-    {
-      feature: 'Packet Length Mean',
-      value: pktLenMean,
-      shap: isPortScanSig ? 2.08 : isSshBruteSig ? 1.46 : pktLenMean < 15 ? 0.95 : -0.44,
-    },
-    {
-      feature: 'PSH Flag Count',
-      value: pshFlags,
-      shap: pshFlags >= 1 && bwdPkts < 5 ? 0.64 : -0.28,
-    },
-    {
-      feature: 'FIN Flag Count',
-      value: finFlags,
-      shap: isDosHulkSig ? 1.14 : finFlags >= 1 && port === 443 ? -0.92 : -0.15,
-    },
+  const featureValues = [
+    bwdPktStd,
+    flowPktsSec,
+    initWinFwd,
+    port,
+    pktLenVar,
+    duration,
+    downUp,
+    fwdPkts,
+    bwdPktMax,
+    flowBytesSec,
+    idleMean,
+    subflowFwd,
+    rstFlags,
+    initWinBwd,
+    fwdLenMean,
+    flowIatMax,
+    pktLenMean,
+    pshFlags,
+    finFlags,
   ];
 
-  const baseLogOdds = -1.65;
-  const totalLogOdds = rawContributions.reduce((acc, item) => acc + item.shap, baseLogOdds);
-  const attackProb = 1 / (1 + Math.exp(-totalLogOdds));
-  const clampedAttackProb = Math.min(0.9994, Math.max(0.0006, attackProb));
-  const isAttack = clampedAttackProb >= 0.5;
+  const rawContributions = MODEL_SHAP_FEATURES.map((feature, idx) => ({
+    feature,
+    value: featureValues[idx],
+    shap: shapVals[idx],
+  }));
 
   let threatCategory: string | null = null;
   let threatConfidence: number | null = null;
   let topClassProbabilities: Array<{ label: string; probability: number }> = [];
 
-  if (isAttack) {
-    // Stage 2 Multiclass Classification
+  if (fast.isAttack) {
     const scores: Record<string, number> = {
       DDoS: 0.05,
       'DoS Hulk': 0.05,
@@ -811,14 +1073,14 @@ export function runLocalCascadeSimulation(features: Record<string, number>): Pre
   const latencyMs = Math.max(4, Math.round((performance.now() - t0) * 10 + 14));
 
   return {
-    binary_prediction: isAttack ? 'ATTACK' : 'BENIGN',
-    attack_probability: Number(clampedAttackProb.toFixed(5)),
-    benign_probability: Number((1 - clampedAttackProb).toFixed(5)),
-    multiclass_executed: isAttack,
+    binary_prediction: fast.isAttack ? 'ATTACK' : 'BENIGN',
+    attack_probability: fast.attackProb,
+    benign_probability: Number((1 - fast.attackProb).toFixed(5)),
+    multiclass_executed: fast.isAttack,
     threat_category: threatCategory,
     threat_confidence: threatConfidence ? Number(threatConfidence.toFixed(5)) : null,
     top_class_probabilities: topClassProbabilities,
-    shap_base_value: baseLogOdds,
+    shap_base_value: -1.65,
     shap_impacts: shapImpacts,
     shap_contributions: shapContributions,
     inference_source: 'simulator',
@@ -850,50 +1112,343 @@ export interface BatchAnalysisResult {
   latency_ms: number;
 }
 
-export function runLocalBatchSimulation(flows: FlowRecord[]): BatchAnalysisResult {
+/**
+ * Streams and analyzes EVERY row of an arbitrarily large CSV file (400,000+ rows)
+ * in 4 MB chunks. Returns exact full-dataset aggregates (total/attack/benign counts,
+ * multiclass counts, global SHAP) plus a representative inspectable FlowRecord sample
+ * (including highest-risk attacks and benign records with original CSV row indices).
+ */
+export async function analyzeCsvFileStream(
+  file: File,
+  expectedTotalRows: number,
+  onProgress?: (progress: StreamProgress) => void
+): Promise<{
+  batchAnalysis: BatchAnalysisResult;
+  sampledFlows: FlowRecord[];
+  matchedColumns: number;
+}> {
   const t0 = performance.now();
-  const rowResults: BatchRowSummary[] = [];
-  const multiclassCounts: Record<string, number> = {};
-  const allShapSums: Record<string, number> = {};
-  const attackShapSums: Record<string, number> = {};
-  let attackCount = 0;
+  const decoder = new TextDecoder('utf-8');
 
-  for (let i = 0; i < flows.length; i++) {
-    const res = runLocalCascadeSimulation(flows[i].features);
-    const isAttack = res.binary_prediction === 'ATTACK';
-    if (isAttack) {
+  let offset = 0;
+  let leftover = '';
+  let headerParsed = false;
+  let matchedColumns = 0;
+  let colIndices: number[] = [];
+
+  // Pre-resolved indices for the 20 fast-model features
+  let idxPort = -1;
+  let idxDur = -1;
+  let idxFwdPkts = -1;
+  let idxBwdPkts = -1;
+  let idxFlowPktsSec = -1;
+  let idxFlowBytesSec = -1;
+  let idxBwdPktMax = -1;
+  let idxBwdPktStd = -1;
+  let idxPktLenMean = -1;
+  let idxPktLenVar = -1;
+  let idxInitWinFwd = -1;
+  let idxInitWinBwd = -1;
+  let idxRst = -1;
+  let idxPsh = -1;
+  let idxFin = -1;
+  let idxDownUp = -1;
+  let idxFlowIatMax = -1;
+  let idxIdleMean = -1;
+  let idxFwdLenMean = -1;
+  let idxSubflowFwd = -1;
+
+  let rowIdx = 0;
+  let attackCount = 0;
+  const multiclassCounts: Record<string, number> = {};
+  const allShapSums = new Float64Array(19);
+  const attackShapSums = new Float64Array(19);
+  const shapScratch = new Array<number>(19).fill(0);
+
+  // Maintain compact inspectable sample:
+  // - Up to 120 initial sequential rows
+  // - Up to 80 attack rows (prioritizing diverse attack classes & high attack probabilities)
+  // - Up to 50 benign rows (in case early rows are all attacks)
+  const MAX_INITIAL_ROWS = 120;
+  const MAX_EXTRA_ATTACK_ROWS = 80;
+  const MAX_EXTRA_BENIGN_ROWS = 50;
+  const sampledFlows: FlowRecord[] = [];
+  const rowResults: BatchRowSummary[] = [];
+  const sampledIdSet = new Set<number>();
+  let extraAttackCount = 0;
+  let extraBenignCount = 0;
+  const seenAttackCatsInSample = new Map<string, number>();
+
+  const parseNum = (cells: string[], idx: number): number => {
+    if (idx < 0 || idx >= cells.length) return 0;
+    const v = Number(cells[idx]);
+    return Number.isFinite(v) ? v : 0;
+  };
+
+  const buildFullRecord = (id: number, cells: string[]): FlowRecord => {
+    const features: Record<string, number> = {};
+    for (let c = 0; c < FEATURE_COLUMNS.length; c++) {
+      const ci = colIndices[c];
+      features[FEATURE_COLUMNS[c]] = parseNum(cells, ci);
+    }
+    return { id, features };
+  };
+
+  const processLine = (trimmed: string) => {
+    if (!headerParsed) {
+      const parsedHeader = buildHeaderIndexMap(trimmed);
+      matchedColumns = parsedHeader.matchedColumns;
+      colIndices = parsedHeader.colIndices;
+      const hm = parsedHeader.headerIndexMap;
+      const findIdx = (name: string) => hm.get(name) ?? hm.get(name.toLowerCase()) ?? -1;
+
+      idxPort = findIdx('Destination Port');
+      idxDur = findIdx('Flow Duration');
+      idxFwdPkts = findIdx('Total Fwd Packets');
+      idxBwdPkts = findIdx('Total Backward Packets');
+      idxFlowPktsSec = findIdx('Flow Packets/s');
+      idxFlowBytesSec = findIdx('Flow Bytes/s');
+      idxBwdPktMax = findIdx('Bwd Packet Length Max');
+      idxBwdPktStd = findIdx('Bwd Packet Length Std');
+      idxPktLenMean = findIdx('Packet Length Mean');
+      idxPktLenVar = findIdx('Packet Length Variance');
+      idxInitWinFwd = findIdx('Init_Win_bytes_forward');
+      idxInitWinBwd = findIdx('Init_Win_bytes_backward');
+      idxRst = findIdx('RST Flag Count');
+      idxPsh = findIdx('PSH Flag Count');
+      idxFin = findIdx('FIN Flag Count');
+      idxDownUp = findIdx('Down/Up Ratio');
+      idxFlowIatMax = findIdx('Flow IAT Max');
+      idxIdleMean = findIdx('Idle Mean');
+      idxFwdLenMean = findIdx('Fwd Packet Length Mean');
+      idxSubflowFwd = findIdx('Subflow Fwd Bytes');
+
+      headerParsed = true;
+      return;
+    }
+
+    const cells = trimmed.split(',');
+    const res = evaluateFeaturesFast(
+      parseNum(cells, idxPort),
+      parseNum(cells, idxDur),
+      parseNum(cells, idxFwdPkts),
+      parseNum(cells, idxBwdPkts),
+      parseNum(cells, idxFlowPktsSec),
+      parseNum(cells, idxFlowBytesSec),
+      parseNum(cells, idxBwdPktMax),
+      parseNum(cells, idxBwdPktStd),
+      parseNum(cells, idxPktLenMean),
+      parseNum(cells, idxPktLenVar),
+      parseNum(cells, idxInitWinFwd),
+      parseNum(cells, idxInitWinBwd),
+      parseNum(cells, idxRst),
+      parseNum(cells, idxPsh),
+      parseNum(cells, idxFin),
+      parseNum(cells, idxDownUp),
+      parseNum(cells, idxFlowIatMax),
+      parseNum(cells, idxIdleMean),
+      parseNum(cells, idxFwdLenMean),
+      parseNum(cells, idxSubflowFwd),
+      shapScratch
+    );
+
+    if (res.isAttack) {
       attackCount += 1;
-      const cat = res.threat_category || 'Unknown';
+      const cat = res.threatCategory || 'Unknown';
       multiclassCounts[cat] = (multiclassCounts[cat] || 0) + 1;
     }
-    rowResults.push({
-      row_index: i,
-      binary_prediction: res.binary_prediction,
-      attack_probability: res.attack_probability,
-      threat_category: res.threat_category,
-      threat_confidence: res.threat_confidence,
-    });
 
-    for (const c of res.shap_contributions) {
-      const mag = Math.abs(c.shap_value);
-      allShapSums[c.feature] = (allShapSums[c.feature] || 0) + mag;
-      if (isAttack) {
-        attackShapSums[c.feature] = (attackShapSums[c.feature] || 0) + mag;
+    for (let k = 0; k < 19; k++) {
+      const mag = Math.abs(shapScratch[k]);
+      allShapSums[k] += mag;
+      if (res.isAttack) {
+        attackShapSums[k] += mag;
       }
     }
+
+    // Decide whether to retain this row in the UI inspection buffer
+    let shouldCapture = false;
+    if (rowIdx < MAX_INITIAL_ROWS) {
+      shouldCapture = true;
+    } else if (res.isAttack && extraAttackCount < MAX_EXTRA_ATTACK_ROWS) {
+      const cat = res.threatCategory || 'Unknown';
+      const seenCatCount = seenAttackCatsInSample.get(cat) ?? 0;
+      // Ensure every attack type gets represented + capture high-risk records across the file
+      if (seenCatCount < 15 || res.attackProb >= 0.95) {
+        shouldCapture = true;
+        extraAttackCount += 1;
+        seenAttackCatsInSample.set(cat, seenCatCount + 1);
+      }
+    } else if (!res.isAttack && extraBenignCount < MAX_EXTRA_BENIGN_ROWS) {
+      const stride = Math.max(1, Math.floor(expectedTotalRows / MAX_EXTRA_BENIGN_ROWS));
+      if (rowIdx % stride === 0) {
+        shouldCapture = true;
+        extraBenignCount += 1;
+      }
+    }
+
+    if (shouldCapture && !sampledIdSet.has(rowIdx)) {
+      sampledIdSet.add(rowIdx);
+      sampledFlows.push(buildFullRecord(rowIdx, cells));
+      rowResults.push({
+        row_index: rowIdx,
+        binary_prediction: res.isAttack ? 'ATTACK' : 'BENIGN',
+        attack_probability: res.attackProb,
+        threat_category: res.threatCategory,
+        threat_confidence: res.threatConfidence,
+      });
+    }
+
+    rowIdx += 1;
+  };
+
+  while (offset < file.size) {
+    const end = Math.min(offset + STREAM_CHUNK_BYTES, file.size);
+    const buffer = await file.slice(offset, end).arrayBuffer();
+    const isLast = end >= file.size;
+    const chunkText = leftover + decoder.decode(buffer, { stream: !isLast });
+
+    let lineStart = 0;
+    let nlIndex = chunkText.indexOf('\n', lineStart);
+    while (nlIndex !== -1) {
+      const trimmed = chunkText.slice(lineStart, nlIndex).trim();
+      if (trimmed.length > 0) {
+        processLine(trimmed);
+      }
+      lineStart = nlIndex + 1;
+      nlIndex = chunkText.indexOf('\n', lineStart);
+    }
+
+    leftover = chunkText.slice(lineStart);
+    offset = end;
+
+    if (onProgress) {
+      const denom = Math.max(expectedTotalRows, rowIdx, 1);
+      onProgress({
+        processedRows: rowIdx,
+        totalRows: Math.max(expectedTotalRows, rowIdx),
+        percent: Math.min(99, Math.round((rowIdx / denom) * 100)),
+      });
+    }
+    await yieldToMain();
   }
 
-  const total = Math.max(1, flows.length);
-  const globalShapAll: GlobalShapFeature[] = Object.entries(allShapSums)
-    .map(([feature, sum]) => ({ feature, mean_abs_shap: Number((sum / total).toFixed(4)) }))
+  if (leftover.trim().length > 0) {
+    processLine(leftover.trim());
+  }
+
+  const total = Math.max(1, rowIdx);
+  const globalShapAll: GlobalShapFeature[] = MODEL_SHAP_FEATURES.map((feature, k) => ({
+    feature,
+    mean_abs_shap: Number((allShapSums[k] / total).toFixed(4)),
+  }))
     .sort((a, b) => b.mean_abs_shap - a.mean_abs_shap)
     .slice(0, 12);
 
   const atkDiv = Math.max(1, attackCount);
   const globalShapAttackOnly: GlobalShapFeature[] =
     attackCount > 0
-      ? Object.entries(attackShapSums)
-          .map(([feature, sum]) => ({ feature, mean_abs_shap: Number((sum / atkDiv).toFixed(4)) }))
+      ? MODEL_SHAP_FEATURES.map((feature, k) => ({
+          feature,
+          mean_abs_shap: Number((attackShapSums[k] / atkDiv).toFixed(4)),
+        }))
+          .sort((a, b) => b.mean_abs_shap - a.mean_abs_shap)
+          .slice(0, 12)
+      : [];
+
+  if (onProgress) {
+    onProgress({ processedRows: rowIdx, totalRows: rowIdx, percent: 100 });
+  }
+
+  return {
+    batchAnalysis: {
+      total_rows: rowIdx,
+      benign_count: rowIdx - attackCount,
+      attack_count: attackCount,
+      multiclass_distribution: multiclassCounts,
+      global_shap_all: globalShapAll,
+      global_shap_attack_only: globalShapAttackOnly,
+      row_results: rowResults,
+      latency_ms: Math.max(12, Math.round(performance.now() - t0)),
+    },
+    sampledFlows,
+    matchedColumns,
+  };
+}
+
+export function runLocalBatchSimulation(flows: FlowRecord[]): BatchAnalysisResult {
+  const t0 = performance.now();
+  const rowResults: BatchRowSummary[] = [];
+  const multiclassCounts: Record<string, number> = {};
+  const allShapSums = new Float64Array(19);
+  const attackShapSums = new Float64Array(19);
+  const shapScratch = new Array<number>(19).fill(0);
+  let attackCount = 0;
+
+  for (let i = 0; i < flows.length; i++) {
+    const f = flows[i].features;
+    const res = evaluateFeaturesFast(
+      f['Destination Port'] ?? 0,
+      f['Flow Duration'] ?? 0,
+      f['Total Fwd Packets'] ?? 0,
+      f['Total Backward Packets'] ?? 0,
+      f['Flow Packets/s'] ?? 0,
+      f['Flow Bytes/s'] ?? 0,
+      f['Bwd Packet Length Max'] ?? 0,
+      f['Bwd Packet Length Std'] ?? 0,
+      f['Packet Length Mean'] ?? 0,
+      f['Packet Length Variance'] ?? 0,
+      f['Init_Win_bytes_forward'] ?? 0,
+      f['Init_Win_bytes_backward'] ?? 0,
+      f['RST Flag Count'] ?? 0,
+      f['PSH Flag Count'] ?? 0,
+      f['FIN Flag Count'] ?? 0,
+      f['Down/Up Ratio'] ?? 0,
+      f['Flow IAT Max'] ?? 0,
+      f['Idle Mean'] ?? 0,
+      f['Fwd Packet Length Mean'] ?? 0,
+      f['Subflow Fwd Bytes'] ?? 0,
+      shapScratch
+    );
+
+    if (res.isAttack) {
+      attackCount += 1;
+      const cat = res.threatCategory || 'Unknown';
+      multiclassCounts[cat] = (multiclassCounts[cat] || 0) + 1;
+    }
+
+    rowResults.push({
+      row_index: flows[i].id,
+      binary_prediction: res.isAttack ? 'ATTACK' : 'BENIGN',
+      attack_probability: res.attackProb,
+      threat_category: res.threatCategory,
+      threat_confidence: res.threatConfidence,
+    });
+
+    for (let k = 0; k < 19; k++) {
+      const mag = Math.abs(shapScratch[k]);
+      allShapSums[k] += mag;
+      if (res.isAttack) {
+        attackShapSums[k] += mag;
+      }
+    }
+  }
+
+  const total = Math.max(1, flows.length);
+  const globalShapAll: GlobalShapFeature[] = MODEL_SHAP_FEATURES.map((feature, k) => ({
+    feature,
+    mean_abs_shap: Number((allShapSums[k] / total).toFixed(4)),
+  }))
+    .sort((a, b) => b.mean_abs_shap - a.mean_abs_shap)
+    .slice(0, 12);
+
+  const atkDiv = Math.max(1, attackCount);
+  const globalShapAttackOnly: GlobalShapFeature[] =
+    attackCount > 0
+      ? MODEL_SHAP_FEATURES.map((feature, k) => ({
+          feature,
+          mean_abs_shap: Number((attackShapSums[k] / atkDiv).toFixed(4)),
+        }))
           .sort((a, b) => b.mean_abs_shap - a.mean_abs_shap)
           .slice(0, 12)
       : [];
@@ -906,7 +1461,7 @@ export function runLocalBatchSimulation(flows: FlowRecord[]): BatchAnalysisResul
     global_shap_all: globalShapAll,
     global_shap_attack_only: globalShapAttackOnly,
     row_results: rowResults,
-    latency_ms: Math.max(12, Math.round((performance.now() - t0) * 10 + 28)),
+    latency_ms: Math.max(12, Math.round(performance.now() - t0)),
   };
 }
 

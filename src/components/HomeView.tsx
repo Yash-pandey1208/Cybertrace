@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, BarChart3, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BarChart3, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { BatchAnalysisResult, FlowRecord } from '../data/threatTraceSchema';
 
 interface HomeViewProps {
@@ -35,44 +35,34 @@ export function HomeView({
 }: HomeViewProps) {
   const [datasetFilter, setDatasetFilter] = useState<OverviewFilter>('all');
 
-  const allRowResults = batchAnalysis?.row_results ?? [];
+  const flowById = useMemo(() => new Map(flows.map((f) => [f.id, f])), [flows]);
 
-  // Filtered rows based on Whole Dataset / Attack Only / Benign Only button
-  const scopedRows = useMemo(() => {
-    if (datasetFilter === 'attack') {
-      return allRowResults.filter((r) => r.binary_prediction === 'ATTACK');
-    }
-    if (datasetFilter === 'benign') {
-      return allRowResults.filter((r) => r.binary_prediction === 'BENIGN');
-    }
-    return allRowResults;
-  }, [allRowResults, datasetFilter]);
-
-  const totalFlows = batchAnalysis?.total_rows ?? flows.length;
+  const totalFlows = batchAnalysis?.total_rows ?? 0;
   const attackFlows = batchAnalysis?.attack_count ?? 0;
-  const normalFlows = batchAnalysis?.benign_count ?? totalFlows;
+  const normalFlows = batchAnalysis?.benign_count ?? 0;
   const threatRate = totalFlows > 0 ? (attackFlows / totalFlows) * 100 : 0;
 
-  // Scoped metrics for Donut, Bar, Pie, and Top Risk Table
-  const scopedAttackCount = scopedRows.filter((r) => r.binary_prediction === 'ATTACK').length;
-  const scopedBenignCount = scopedRows.filter((r) => r.binary_prediction === 'BENIGN').length;
-  const scopedTotal = scopedRows.length;
+  // Exact full-dataset scoped totals (accurate across 400,000+ rows)
+  const scopedAttackCount = datasetFilter === 'benign' ? 0 : attackFlows;
+  const scopedBenignCount = datasetFilter === 'attack' ? 0 : normalFlows;
+  const scopedTotal = scopedAttackCount + scopedBenignCount;
   const scopedThreatPct = scopedTotal > 0 ? (scopedAttackCount / scopedTotal) * 100 : 0;
 
-  // Automated Insights
-  const insights = useMemo(() => {
-    if (!batchAnalysis) {
-      return {
-        dominantThreat: 'Pending Dataset Scan',
-        dominantCount: 0,
-        dominantShare: 0,
-        topDriver: 'Run Refresh Analysis to compute SHAP drivers',
-        summaryLines: [
-          `${flows.length} network flows are staged in memory and ready for batch classification.`,
-          'Click Refresh Analysis to populate Normal vs ATTACK splits, category pie charts, and top-risk records.',
-        ],
-      };
+  // Scoped sampled rows for Top Risk Traffic Records table
+  const scopedSampleRows = useMemo(() => {
+    const allSample = batchAnalysis?.row_results ?? [];
+    if (datasetFilter === 'attack') {
+      return allSample.filter((r) => r.binary_prediction === 'ATTACK');
     }
+    if (datasetFilter === 'benign') {
+      return allSample.filter((r) => r.binary_prediction === 'BENIGN');
+    }
+    return allSample;
+  }, [batchAnalysis, datasetFilter]);
+
+  // Automated Insights computed from exact full-dataset aggregates
+  const insights = useMemo(() => {
+    if (!batchAnalysis) return null;
 
     const sortedAttacks = Object.entries(batchAnalysis.multiclass_distribution).sort(
       (a, b) => b[1] - a[1]
@@ -99,10 +89,6 @@ export function HomeView({
         ? batchAnalysis.global_shap_attack_only[0]?.feature ?? 'Flow Packets/s'
         : batchAnalysis.global_shap_all[0]?.feature ?? 'Flow Packets/s';
 
-    const highConfidenceCount = scopedRows.filter(
-      (r) => r.binary_prediction === 'ATTACK' && r.attack_probability >= 0.85
-    ).length;
-
     const scopeText =
       datasetFilter === 'all'
         ? 'Whole Dataset'
@@ -113,18 +99,18 @@ export function HomeView({
     const summaryLines =
       datasetFilter === 'benign'
         ? [
-            `Viewing ${normalFlows} cleared Normal (BENIGN) flows (${(100 - threatRate).toFixed(1)}% of total traffic).`,
+            `Viewing ${normalFlows.toLocaleString()} cleared Normal (BENIGN) flows (${(100 - threatRate).toFixed(1)}% of ${totalFlows.toLocaleString()} total flows).`,
             `All benign flows were short-circuited after Stage 1 binary gating without invoking the 15-class classifier.`,
           ]
         : attackFlows > 0
           ? [
-              `Active filter [${scopeText}]: showing ${scopedTotal} flows (${scopedAttackCount} ATTACK, ${scopedBenignCount} BENIGN).`,
-              `${dominant ? dominant[0] : 'Attack'} is the dominant threat signature with ${dominant ? dominant[1] : 0} flagged flow${(dominant?.[1] ?? 0) === 1 ? '' : 's'} (${attackFlows > 0 ? Math.round(((dominant?.[1] ?? 0) / attackFlows) * 100) : 0}% of detected attacks).`,
-              `${highConfidenceCount} record${highConfidenceCount === 1 ? '' : 's'} exceeded 85% attack probability, driven primarily by ${topDriver}.`,
+              `Active filter [${scopeText}]: showing ${scopedTotal.toLocaleString()} flows (${scopedAttackCount.toLocaleString()} ATTACK, ${scopedBenignCount.toLocaleString()} BENIGN).`,
+              `${dominant ? dominant[0] : 'Attack'} is the dominant threat signature with ${(dominant?.[1] ?? 0).toLocaleString()} flagged flow${(dominant?.[1] ?? 0) === 1 ? '' : 's'} (${attackFlows > 0 ? Math.round(((dominant?.[1] ?? 0) / attackFlows) * 100) : 0}% of detected attacks).`,
+              `Primary XGBoost SHAP feature driver across this scope is ${topDriver} (full batch analyzed in ${batchAnalysis.latency_ms.toLocaleString()} ms).`,
             ]
           : [
-              `All ${totalFlows} analyzed network flows cleared Stage 1 binary gating as Normal (BENIGN) traffic.`,
-              `Stage 2 multiclass inference was skipped across the batch (${batchAnalysis.latency_ms} ms).`,
+              `All ${totalFlows.toLocaleString()} analyzed network flows cleared Stage 1 binary gating as Normal (BENIGN) traffic.`,
+              `Stage 2 multiclass inference was skipped across the batch (${batchAnalysis.latency_ms.toLocaleString()} ms).`,
             ];
 
     return {
@@ -136,19 +122,17 @@ export function HomeView({
     };
   }, [
     batchAnalysis,
-    flows.length,
     datasetFilter,
     normalFlows,
     totalFlows,
     attackFlows,
-    scopedRows,
     scopedTotal,
     scopedAttackCount,
     scopedBenignCount,
     threatRate,
   ]);
 
-  // 1. Donut Chart data: Normal vs ATTACK Traffic (scoped)
+  // 1. Donut Chart data (exact full-dataset counts)
   const donutData = useMemo(
     () =>
       [
@@ -158,54 +142,88 @@ export function HomeView({
     [scopedBenignCount, scopedAttackCount]
   );
 
-  // 2. Horizontal Bar Chart data: Flow Count by Attack Type / Category
+  // 2. Horizontal Bar Chart data (exact full-dataset multiclass counts)
   const categoryBarData = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const row of scopedRows) {
-      const label =
-        row.binary_prediction === 'ATTACK'
-          ? row.threat_category || 'Unclassified Attack'
-          : 'BENIGN';
-      if (datasetFilter === 'all' && label === 'BENIGN') {
-        // On Whole Dataset, horizontal bar chart focuses on attack types when attacks exist
-        if (attackFlows > 0) continue;
-      }
-      counts[label] = (counts[label] || 0) + 1;
+    if (!batchAnalysis) return [];
+    if (datasetFilter === 'benign') {
+      return normalFlows > 0 ? [{ name: 'BENIGN', count: normalFlows }] : [];
     }
-    return Object.entries(counts)
+    const entries = Object.entries(batchAnalysis.multiclass_distribution)
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count);
-  }, [scopedRows, datasetFilter, attackFlows]);
-
-  // 3. Pie Chart data (replaces Radar Chart): Complete Category Share Pie
-  const categoryPieData = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const row of scopedRows) {
-      const label =
-        row.binary_prediction === 'ATTACK'
-          ? row.threat_category || 'Unclassified Attack'
-          : 'BENIGN (Normal)';
-      counts[label] = (counts[label] || 0) + 1;
+    if (entries.length === 0 && datasetFilter === 'all' && normalFlows > 0) {
+      return [{ name: 'BENIGN', count: normalFlows }];
     }
-    return Object.entries(counts)
-      .map(([name, value], idx) => ({
-        name,
-        value,
-        color: name.startsWith('BENIGN') ? '#22C55E' : PIE_COLORS[idx % PIE_COLORS.length],
-      }))
-      .sort((a, b) => b.value - a.value);
-  }, [scopedRows]);
+    return entries;
+  }, [batchAnalysis, datasetFilter, normalFlows]);
 
-  // Top Risk Traffic Records sorted descending by attack probability (scoped)
+  // 3. Category Distribution Pie Chart data (exact full-dataset counts)
+  const categoryPieData = useMemo(() => {
+    if (!batchAnalysis) return [];
+    const items: Array<{ name: string; value: number; color: string }> = [];
+
+    if (datasetFilter !== 'attack' && normalFlows > 0) {
+      items.push({ name: 'BENIGN (Normal)', value: normalFlows, color: '#22C55E' });
+    }
+    if (datasetFilter !== 'benign') {
+      const sortedAttacks = Object.entries(batchAnalysis.multiclass_distribution).sort(
+        (a, b) => b[1] - a[1]
+      );
+      sortedAttacks.forEach(([name, value], idx) => {
+        if (value > 0) {
+          items.push({
+            name,
+            value,
+            color: PIE_COLORS[idx % PIE_COLORS.length],
+          });
+        }
+      });
+    }
+
+    return items.sort((a, b) => b.value - a.value);
+  }, [batchAnalysis, datasetFilter, normalFlows]);
+
+  // Top Risk Traffic Records sorted descending by attack probability
   const topRiskRecords = useMemo(() => {
-    return [...scopedRows]
+    return [...scopedSampleRows]
       .sort((a, b) => b.attack_probability - a.attack_probability)
       .slice(0, 12)
       .map((row) => ({
         ...row,
-        flow: flows[row.row_index],
+        flow: flowById.get(row.row_index),
       }));
-  }, [scopedRows, flows]);
+  }, [scopedSampleRows, flowById]);
+
+  // Strict empty state when no dataset has been uploaded and analyzed yet
+  if (!batchAnalysis || !insights) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <div className="inline-block bg-black text-[#C1FF00] font-mono text-xs font-bold uppercase tracking-wider px-3 py-1">
+            02 Overview · Data Visualization
+          </div>
+          <section className="bg-white border-2 border-black neo-shadow p-6 sm:p-8">
+            <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight text-black leading-[1.04]">
+              Network security overview
+            </h1>
+            <p className="mt-3 text-sm sm:text-base text-black/80 max-w-2xl">
+              Upload a CSV dataset and click ANALYZE on 01 Analyze Traffic to populate full-dataset overview metrics, attack distributions, and top-risk traffic records.
+            </p>
+            <div className="mt-6">
+              <button
+                type="button"
+                onClick={() => onNavigate('analyze')}
+                className="neo-btn inline-flex items-center gap-2 bg-[#C1FF00] text-black font-mono text-xs font-bold uppercase tracking-wider px-5 py-3 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Go to 01 Analyze Traffic
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -265,7 +283,7 @@ export function HomeView({
                     : 'bg-white text-black hover:bg-[#F2F0E6]'
                 }`}
               >
-                Whole Dataset ({totalFlows})
+                Whole Dataset ({totalFlows.toLocaleString()})
               </button>
               <button
                 type="button"
@@ -276,7 +294,7 @@ export function HomeView({
                     : 'bg-white text-black hover:bg-[#F2F0E6]'
                 }`}
               >
-                Attack Only ({attackFlows})
+                Attack Only ({attackFlows.toLocaleString()})
               </button>
               <button
                 type="button"
@@ -287,7 +305,7 @@ export function HomeView({
                     : 'bg-white text-black hover:bg-[#F2F0E6]'
                 }`}
               >
-                Benign Only ({normalFlows})
+                Benign Only ({normalFlows.toLocaleString()})
               </button>
             </div>
           </div>
@@ -319,7 +337,7 @@ export function HomeView({
             </div>
             {insights.dominantCount > 0 && (
               <div className="mt-1.5 font-mono text-xs font-bold tabular-nums">
-                {insights.dominantCount} FLOWS · {insights.dominantShare}% SHARE
+                {insights.dominantCount.toLocaleString()} FLOWS · {insights.dominantShare}% SHARE
               </div>
             )}
           </div>
@@ -345,7 +363,7 @@ export function HomeView({
         </div>
       </section>
 
-      {/* Traffic Analysis Summary: 4 Large High-Contrast Metric Boxes (clickable to filter too!) */}
+      {/* Traffic Analysis Summary: 4 Large High-Contrast Metric Boxes */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
         <button
           type="button"
@@ -357,7 +375,7 @@ export function HomeView({
           <div className="font-mono text-xs font-bold uppercase tracking-wider text-black/70">
             Total Flows
           </div>
-          <div className="mt-2 text-4xl font-black font-mono tabular-nums tracking-tight">
+          <div className="mt-2 text-3xl sm:text-4xl font-black font-mono tabular-nums tracking-tight break-all">
             {totalFlows.toLocaleString()}
           </div>
           <div className="mt-3 pt-2.5 border-t border-dotted border-black font-mono text-xs">
@@ -375,7 +393,7 @@ export function HomeView({
           <div className="font-mono text-xs font-bold uppercase tracking-wider">
             Attack Flows
           </div>
-          <div className="mt-2 text-4xl font-black font-mono tabular-nums tracking-tight">
+          <div className="mt-2 text-3xl sm:text-4xl font-black font-mono tabular-nums tracking-tight break-all">
             {attackFlows.toLocaleString()}
           </div>
           <div className="mt-3 pt-2.5 border-t border-dotted border-black font-mono text-xs font-bold">
@@ -393,7 +411,7 @@ export function HomeView({
           <div className="font-mono text-xs font-bold uppercase tracking-wider">
             Normal Flows
           </div>
-          <div className="mt-2 text-4xl font-black font-mono tabular-nums tracking-tight">
+          <div className="mt-2 text-3xl sm:text-4xl font-black font-mono tabular-nums tracking-tight break-all">
             {normalFlows.toLocaleString()}
           </div>
           <div className="mt-3 pt-2.5 border-t border-dotted border-black font-mono text-xs font-bold">
@@ -405,7 +423,7 @@ export function HomeView({
           <div className="font-mono text-xs font-bold uppercase tracking-wider text-[#C1FF00]">
             Threat Rate
           </div>
-          <div className="mt-2 text-4xl font-black font-mono tabular-nums tracking-tight">
+          <div className="mt-2 text-3xl sm:text-4xl font-black font-mono tabular-nums tracking-tight">
             {threatRate.toFixed(1)}%
           </div>
           <div className="mt-3 pt-2.5 border-t border-dotted border-white/50 font-mono text-xs text-white/90">
@@ -423,7 +441,7 @@ export function HomeView({
               Normal vs ATTACK Traffic
             </div>
             <p className="text-xs text-black/70 mt-0.5">
-              Donut split ({scopedTotal} flows in view)
+              Donut split ({scopedTotal.toLocaleString()} flows in view)
             </p>
           </div>
 
@@ -543,7 +561,7 @@ export function HomeView({
           )}
         </div>
 
-        {/* 3. Pie Chart (Replaces Radar Chart): Traffic & Attack Category Share */}
+        {/* 3. Pie Chart: Category Distribution Pie */}
         <div className="lg:col-span-4 bg-white border-2 border-black neo-shadow p-6 flex flex-col justify-between">
           <div className="pb-3 border-b border-dotted border-black">
             <div className="font-mono text-xs font-bold uppercase tracking-wider text-black">
@@ -602,7 +620,7 @@ export function HomeView({
                       <span className="font-bold text-black truncate">{entry.name}</span>
                     </span>
                     <span className="font-bold tabular-nums text-black shrink-0">
-                      {entry.value} ({scopedTotal > 0 ? ((entry.value / scopedTotal) * 100).toFixed(0) : 0}%)
+                      {entry.value.toLocaleString()} ({scopedTotal > 0 ? ((entry.value / scopedTotal) * 100).toFixed(0) : 0}%)
                     </span>
                   </div>
                 ))}
@@ -653,7 +671,7 @@ export function HomeView({
                       className="hover:bg-[#F2F0E6] cursor-pointer transition-colors"
                     >
                       <td className="py-3 px-4 font-bold tabular-nums border-r border-dotted border-black">
-                        #{String(rec.row_index).padStart(2, '0')}
+                        #{rec.row_index.toLocaleString()}
                       </td>
                       <td className="py-3 px-4 font-bold border-r border-dotted border-black">
                         <span

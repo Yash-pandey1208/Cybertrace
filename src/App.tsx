@@ -1,15 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import { ExplainabilityView } from './components/ExplainabilityView';
 import { HomeView } from './components/HomeView';
 import { ResultsView } from './components/ResultsView';
 import {
   SAMPLE_FLOWS,
+  analyzeCsvFileStream,
   runLocalBatchSimulation,
   runLocalCascadeSimulation,
+  stageCsvFile,
   type BatchAnalysisResult,
   type FlowRecord,
   type PredictionResult,
+  type StreamProgress,
 } from './data/threatTraceSchema';
 
 type NavTab = 'analyze' | 'overview' | 'explainability';
@@ -25,19 +28,29 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('analyze');
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
 
-  // Shared dataset, batch analytics, and row-level SHAP state
-  const [flows, setFlows] = useState<FlowRecord[]>(SAMPLE_FLOWS);
-  const [sourceName, setSourceName] = useState<string>('built_in_cicids2017_flows.csv');
-  const [matchedCols, setMatchedCols] = useState<number>(65);
-  const [selectedRow, setSelectedRow] = useState<number>(1);
+  // Strict empty initial state: NO preloaded CSV, NO attack/benign counts, NO details shown
+  // until the user uploads/loads a CSV AND clicks the ANALYZE button.
+  const [stagedFile, setStagedFile] = useState<File | null>(null);
+  const [stagedSampleFlows, setStagedSampleFlows] = useState<FlowRecord[] | null>(null);
+  const [sourceName, setSourceName] = useState<string | null>(null);
+  const [totalStagedRows, setTotalStagedRows] = useState<number>(0);
+  const [matchedCols, setMatchedCols] = useState<number>(0);
+
+  // Post-analysis state (strictly null / empty until ANALYZE finishes)
+  const [flows, setFlows] = useState<FlowRecord[]>([]);
+  const [selectedRow, setSelectedRow] = useState<number | null>(null);
   const [prediction, setPrediction] = useState<PredictionResult | null>(null);
   const [batchAnalysis, setBatchAnalysis] = useState<BatchAnalysisResult | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+
+  // Loading & streaming progress states
+  const [isStaging, setIsStaging] = useState<boolean>(false);
   const [isBatchLoading, setIsBatchLoading] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [progress, setProgress] = useState<StreamProgress | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const runClassification = (rowIdx: number, flowList: FlowRecord[] = flows) => {
-    const target = flowList[rowIdx];
+  const runClassification = (rowId: number, flowList: FlowRecord[] = flows) => {
+    const target = flowList.find((f) => f.id === rowId);
     if (!target) return;
 
     setIsLoading(true);
@@ -47,34 +60,100 @@ export default function App() {
     setIsLoading(false);
   };
 
-  const runBatchAnalysis = (flowList: FlowRecord[] = flows) => {
-    if (flowList.length === 0) return;
-
-    setIsBatchLoading(true);
+  const handleStageCsvFile = async (file: File) => {
     setErrorMessage(null);
-    const batchSim = runLocalBatchSimulation(flowList);
-    setBatchAnalysis(batchSim);
-    setIsBatchLoading(false);
-  };
+    setIsStaging(true);
+    setProgress({ processedRows: 0, totalRows: 0, percent: 0 });
 
-  useEffect(() => {
-    runBatchAnalysis(SAMPLE_FLOWS);
-    runClassification(1, SAMPLE_FLOWS);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const handleSelectRow = (rowIdx: number) => {
-    setSelectedRow(rowIdx);
-    runClassification(rowIdx, flows);
-  };
-
-  const handleFlowsLoaded = (nextFlows: FlowRecord[], nextSource: string, nextMatched: number) => {
-    setFlows(nextFlows);
-    setSourceName(nextSource);
-    setMatchedCols(nextMatched);
-    setSelectedRow(0);
+    // Clear previous analysis immediately when staging a new dataset
     setBatchAnalysis(null);
-    runClassification(0, nextFlows);
+    setPrediction(null);
+    setSelectedRow(null);
+    setFlows([]);
+    setStagedSampleFlows(null);
+    setStagedFile(null);
+    setSourceName(null);
+    setTotalStagedRows(0);
+    setMatchedCols(0);
+
+    try {
+      const staged = await stageCsvFile(file, (p) => setProgress(p));
+      setStagedFile(file);
+      setSourceName(staged.fileName);
+      setTotalStagedRows(staged.totalRows);
+      setMatchedCols(staged.matchedColumns);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to parse uploaded CSV.');
+    } finally {
+      setIsStaging(false);
+      setProgress(null);
+    }
+  };
+
+  const handleLoadSampleFlows = () => {
+    setErrorMessage(null);
+    setStagedFile(null);
+    setStagedSampleFlows(SAMPLE_FLOWS);
+    setSourceName('sample_cicids2017_flows.csv');
+    setTotalStagedRows(SAMPLE_FLOWS.length);
+    setMatchedCols(65);
+
+    // Keep results hidden until user clicks ANALYZE
+    setFlows([]);
+    setBatchAnalysis(null);
+    setPrediction(null);
+    setSelectedRow(null);
+  };
+
+  const handleAnalyzeDataset = async () => {
+    if (!stagedFile && !stagedSampleFlows) return;
+
+    setErrorMessage(null);
+    setIsBatchLoading(true);
+    setProgress({ processedRows: 0, totalRows: totalStagedRows, percent: 0 });
+
+    try {
+      if (stagedFile) {
+        const result = await analyzeCsvFileStream(stagedFile, totalStagedRows, (p) =>
+          setProgress(p)
+        );
+        setFlows(result.sampledFlows);
+        setBatchAnalysis(result.batchAnalysis);
+        setTotalStagedRows(result.batchAnalysis.total_rows);
+        setMatchedCols(result.matchedColumns);
+
+        if (result.sampledFlows.length > 0) {
+          const firstRowId = result.sampledFlows[0].id;
+          setSelectedRow(firstRowId);
+          runClassification(firstRowId, result.sampledFlows);
+        } else {
+          setSelectedRow(null);
+          setPrediction(null);
+        }
+      } else if (stagedSampleFlows) {
+        const batchSim = runLocalBatchSimulation(stagedSampleFlows);
+        setFlows(stagedSampleFlows);
+        setBatchAnalysis(batchSim);
+
+        if (stagedSampleFlows.length > 0) {
+          const firstRowId = stagedSampleFlows[0].id;
+          setSelectedRow(firstRowId);
+          runClassification(firstRowId, stagedSampleFlows);
+        }
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Failed to analyze uploaded CSV dataset.'
+      );
+    } finally {
+      setIsBatchLoading(false);
+      setProgress(null);
+    }
+  };
+
+  const handleSelectRow = (rowId: number) => {
+    setSelectedRow(rowId);
+    runClassification(rowId, flows);
   };
 
   const handleSelectTab = (tab: NavTab) => {
@@ -83,12 +162,14 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const hasDatasetStaged = Boolean(stagedFile || stagedSampleFlows);
+
   return (
     <div className="min-h-screen neon-grid-bg text-black flex flex-col">
-      {/* Sharp Rectangular Neon Grid Top Bar — Exactly 3 Tabs in Exact Order, No Code/Deploy or ZIP */}
+      {/* Sharp Rectangular Neon Grid Top Bar — Exactly 3 Tabs in Exact Order */}
       <header className="sticky top-0 z-30 bg-[#F2F0E6]/95 backdrop-blur-xs border-b-2 border-black">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-6">
-          {/* Zone 1: Brand Wordmark */}
+          {/* Brand Wordmark */}
           <button
             type="button"
             onClick={() => handleSelectTab('analyze')}
@@ -97,7 +178,7 @@ export default function App() {
             ThreatTrace
           </button>
 
-          {/* Zone 2: Exact 3 Sharp Rectangular Navigation Tabs */}
+          {/* Exact 3 Sharp Rectangular Navigation Tabs */}
           <nav
             className="hidden md:flex items-center border-[1.5px] border-black bg-white"
             aria-label="Primary navigation"
@@ -159,19 +240,23 @@ export default function App() {
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {activeTab === 'analyze' && (
           <ResultsView
+            hasDatasetStaged={hasDatasetStaged}
+            totalStagedRows={totalStagedRows}
             flows={flows}
             sourceName={sourceName}
             matchedCols={matchedCols}
             selectedRow={selectedRow}
             prediction={prediction}
             batchAnalysis={batchAnalysis}
+            isStaging={isStaging}
             isBatchLoading={isBatchLoading}
             isLoading={isLoading}
+            progress={progress}
             errorMessage={errorMessage}
-            onFlowsLoaded={handleFlowsLoaded}
-            onAnalyzeDataset={() => runBatchAnalysis(flows)}
+            onStageCsvFile={handleStageCsvFile}
+            onLoadSampleFlows={handleLoadSampleFlows}
+            onAnalyzeDataset={() => void handleAnalyzeDataset()}
             onSelectRow={handleSelectRow}
-            onError={setErrorMessage}
             onOpenOverview={() => handleSelectTab('overview')}
           />
         )}
@@ -180,11 +265,11 @@ export default function App() {
           <HomeView
             flows={flows}
             batchAnalysis={batchAnalysis}
-            onAnalyzeDataset={() => runBatchAnalysis(flows)}
-            onInspectRow={(rowIdx) => {
-              setSelectedRow(rowIdx);
+            onAnalyzeDataset={() => void handleAnalyzeDataset()}
+            onInspectRow={(rowId) => {
+              setSelectedRow(rowId);
               setActiveTab('analyze');
-              runClassification(rowIdx, flows);
+              runClassification(rowId, flows);
             }}
             onNavigate={handleSelectTab}
           />
@@ -197,7 +282,6 @@ export default function App() {
             selectedRow={selectedRow}
             flows={flows}
             onSelectFlowRow={handleSelectRow}
-            onAnalyzeDataset={() => runBatchAnalysis(flows)}
             onBackToAnalyze={() => handleSelectTab('analyze')}
           />
         )}

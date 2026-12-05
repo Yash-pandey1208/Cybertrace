@@ -1,17 +1,18 @@
-import { useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Upload,
 } from 'lucide-react';
 import {
-  SAMPLE_FLOWS,
   generateSampleCsv,
-  parseCsvFlows,
   type BatchAnalysisResult,
   type FlowRecord,
   type PredictionResult,
+  type StreamProgress,
 } from '../data/threatTraceSchema';
 
 const ATTACK_EXPLANATIONS: Record<string, string> = {
@@ -53,56 +54,57 @@ function getAttackWhyReason(attackType: string): string {
 }
 
 interface ResultsViewProps {
+  hasDatasetStaged: boolean;
+  totalStagedRows: number;
   flows: FlowRecord[];
-  sourceName: string;
+  sourceName: string | null;
   matchedCols: number;
   selectedRow: number | null;
   prediction: PredictionResult | null;
   batchAnalysis: BatchAnalysisResult | null;
+  isStaging: boolean;
   isBatchLoading: boolean;
   isLoading: boolean;
+  progress: StreamProgress | null;
   errorMessage: string | null;
-  onFlowsLoaded: (flows: FlowRecord[], sourceName: string, matchedCols: number) => void;
+  onStageCsvFile: (file: File) => Promise<void>;
+  onLoadSampleFlows: () => void;
   onAnalyzeDataset: () => void;
-  onSelectRow: (rowIdx: number) => void;
-  onError: (msg: string | null) => void;
+  onSelectRow: (rowId: number) => void;
   onOpenOverview: () => void;
 }
 
+const ROWS_PER_PAGE = 20;
+
 export function ResultsView({
+  hasDatasetStaged,
+  totalStagedRows,
   flows,
   sourceName,
   matchedCols,
   selectedRow,
   prediction,
   batchAnalysis,
+  isStaging,
   isBatchLoading,
   isLoading,
+  progress,
   errorMessage,
-  onFlowsLoaded,
+  onStageCsvFile,
+  onLoadSampleFlows,
   onAnalyzeDataset,
   onSelectRow,
-  onError,
   onOpenOverview,
 }: ResultsViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
-
-  const processCsvFile = async (file: File) => {
-    onError(null);
-    try {
-      const text = await file.text();
-      const parsed = parseCsvFlows(text);
-      onFlowsLoaded(parsed.flows, file.name, parsed.matchedColumns);
-    } catch (err) {
-      onError(err instanceof Error ? err.message : 'Unable to parse uploaded CSV.');
-    }
-  };
+  const [tablePage, setTablePage] = useState(0);
 
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-    await processCsvFile(file);
+    setTablePage(0);
+    await onStageCsvFile(file);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -111,7 +113,8 @@ export function ResultsView({
     setIsDragging(false);
     const file = event.dataTransfer.files?.[0];
     if (file) {
-      await processCsvFile(file);
+      setTablePage(0);
+      await onStageCsvFile(file);
     }
   };
 
@@ -128,9 +131,16 @@ export function ResultsView({
     URL.revokeObjectURL(url);
   };
 
-  const batchVerdictMap = new Map(
-    (batchAnalysis?.row_results ?? []).map((r) => [r.row_index, r])
+  const batchVerdictMap = useMemo(
+    () => new Map((batchAnalysis?.row_results ?? []).map((r) => [r.row_index, r])),
+    [batchAnalysis]
   );
+
+  const totalPages = Math.max(1, Math.ceil(flows.length / ROWS_PER_PAGE));
+  const safePage = Math.min(tablePage, totalPages - 1);
+  const visibleFlows = flows.slice(safePage * ROWS_PER_PAGE, (safePage + 1) * ROWS_PER_PAGE);
+
+  const isAnalyzed = Boolean(batchAnalysis);
 
   return (
     <div className="space-y-6">
@@ -162,8 +172,12 @@ export function ResultsView({
               </button>
               <button
                 type="button"
-                onClick={() => onFlowsLoaded(SAMPLE_FLOWS, 'built_in_cicids2017_flows.csv', 65)}
-                className="neo-btn inline-flex items-center gap-2 bg-[#C1FF00] text-black font-mono text-xs font-bold uppercase px-4 py-2.5 cursor-pointer whitespace-nowrap"
+                onClick={() => {
+                  setTablePage(0);
+                  onLoadSampleFlows();
+                }}
+                disabled={isStaging || isBatchLoading}
+                className="neo-btn inline-flex items-center gap-2 bg-[#C1FF00] text-black font-mono text-xs font-bold uppercase px-4 py-2.5 cursor-pointer whitespace-nowrap disabled:opacity-60"
               >
                 Load Sample Flows
               </button>
@@ -178,11 +192,15 @@ export function ResultsView({
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={(e) => void handleDrop(e)}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              if (!isStaging && !isBatchLoading) fileInputRef.current?.click();
+            }}
             role="button"
             tabIndex={0}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click();
+              if ((e.key === 'Enter' || e.key === ' ') && !isStaging && !isBatchLoading) {
+                fileInputRef.current?.click();
+              }
             }}
             className={`lg:col-span-5 bg-[#4F38FF] border-2 border-black neo-shadow p-6 sm:p-8 flex flex-col justify-between text-white cursor-pointer transition-colors ${
               isDragging ? 'bg-[#3B24E6]' : 'hover:bg-[#432CEB]'
@@ -203,14 +221,26 @@ export function ResultsView({
             </div>
 
             <div className="my-6 border-2 border-dashed border-white/75 p-5">
-              <div className="text-2xl font-extrabold tracking-tight">Drop a flow file.</div>
+              <div className="text-2xl font-extrabold tracking-tight">
+                {isStaging
+                  ? 'Reading CSV...'
+                  : hasDatasetStaged
+                    ? `${totalStagedRows.toLocaleString()} rows loaded.`
+                    : 'Drop a flow file.'}
+              </div>
               <p className="mt-1.5 font-mono text-xs text-white/85">
-                CLICK OR DRAG 65-COLUMN CICIDS2017 .CSV HERE
+                {isStaging && progress
+                  ? `SCANNING ${progress.processedRows.toLocaleString()} ROWS (${progress.percent}%)`
+                  : hasDatasetStaged
+                    ? 'CLICK ANALYZE BELOW TO RUN FULL-DATASET DETECTION'
+                    : 'CLICK OR DRAG 65-COLUMN CICIDS2017 .CSV HERE'}
               </p>
             </div>
 
             <div className="font-mono text-xs text-white/90 truncate">
-              ACTIVE: {sourceName} ({matchedCols}/65 COLS)
+              {sourceName
+                ? `STAGED: ${sourceName} · ${totalStagedRows.toLocaleString()} ROWS (${matchedCols}/65 COLS)`
+                : 'NO CSV UPLOADED YET'}
             </div>
           </div>
         </section>
@@ -224,347 +254,404 @@ export function ResultsView({
         </div>
       )}
 
-      {/* Bold ANALYZE Action Button */}
-      <section className="space-y-4">
-        <div className="flex justify-center">
-          <button
-            type="button"
-            onClick={onAnalyzeDataset}
-            disabled={isBatchLoading || flows.length === 0}
-            className="neo-btn w-full sm:w-auto min-w-[260px] bg-[#C1FF00] hover:bg-[#B2F000] text-black border-2 border-black neo-shadow py-3.5 px-12 text-xl sm:text-2xl font-black uppercase tracking-widest cursor-pointer transition-colors disabled:opacity-60"
-          >
-            {isBatchLoading ? 'ANALYZING...' : 'ANALYZE'}
-          </button>
-        </div>
+      {/* Bold ANALYZE Action Button (Visible & enabled once a CSV is uploaded/staged) */}
+      {hasDatasetStaged && (
+        <section className="space-y-4">
+          <div className="flex flex-col items-center gap-3">
+            <button
+              type="button"
+              onClick={onAnalyzeDataset}
+              disabled={isBatchLoading || isStaging || totalStagedRows === 0}
+              className="neo-btn w-full sm:w-auto min-w-[260px] bg-[#C1FF00] hover:bg-[#B2F000] text-black border-2 border-black neo-shadow py-3.5 px-12 text-xl sm:text-2xl font-black uppercase tracking-widest cursor-pointer transition-colors disabled:opacity-60"
+            >
+              {isBatchLoading
+                ? progress
+                  ? `ANALYZING ${progress.percent}%`
+                  : 'ANALYZING...'
+                : 'ANALYZE'}
+            </button>
 
-        {batchAnalysis && (() => {
-          const total = Math.max(batchAnalysis.total_rows, 1);
-          const attackPct = ((batchAnalysis.attack_count / total) * 100).toFixed(1);
-          const benignPct = ((batchAnalysis.benign_count / total) * 100).toFixed(1);
-
-          const sortedAttacks = Object.entries(batchAnalysis.multiclass_distribution).sort(
-            (a, b) => b[1] - a[1]
-          );
-          const highestAttack = sortedAttacks[0] ?? null;
-          const highestAttackName = highestAttack?.[0] ?? null;
-          const highestAttackCount = highestAttack?.[1] ?? 0;
-          const highestAttackShare =
-            batchAnalysis.attack_count > 0
-              ? ((highestAttackCount / batchAnalysis.attack_count) * 100).toFixed(1)
-              : '0.0';
-          const topAttackDrivers = batchAnalysis.global_shap_attack_only.slice(0, 3);
-
-          return (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Left Card: Number of Attack & Benign Flows */}
-              <div className="bg-white border-2 border-black neo-shadow p-6 flex flex-col justify-between gap-5">
-                <div className="flex items-start justify-between gap-3 pb-3 border-b border-dotted border-black">
-                  <div>
-                    <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-black">
-                      Attack vs Benign Flow Counts
-                    </h3>
-                    <p className="text-xs text-black/70 mt-0.5">
-                      Stage 1 binary detection tally across uploaded CSV
-                    </p>
-                  </div>
-                  <span className="font-mono text-xs font-bold bg-[#F2F0E6] border border-black px-2 py-0.5 tabular-nums">
-                    TOTAL: {batchAnalysis.total_rows}
+            {isBatchLoading && progress && (
+              <div className="w-full max-w-md bg-white border-2 border-black p-3 space-y-2">
+                <div className="flex justify-between font-mono text-xs font-bold text-black tabular-nums">
+                  <span>PROCESSING FULL CSV</span>
+                  <span>
+                    {progress.processedRows.toLocaleString()} / {progress.totalRows.toLocaleString()} ROWS ({progress.percent}%)
                   </span>
                 </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="bg-[#FF3B30] border-2 border-black p-5 text-black flex flex-col justify-between">
-                    <div className="font-mono text-xs font-bold uppercase tracking-wider">
-                      No. of Attacks
-                    </div>
-                    <div className="mt-3 text-5xl font-black font-mono tabular-nums leading-none">
-                      {batchAnalysis.attack_count.toLocaleString()}
-                    </div>
-                    <div className="mt-4 pt-2.5 border-t border-black font-mono text-xs font-bold tabular-nums">
-                      {attackPct}% OF DATASET
-                    </div>
-                  </div>
-
-                  <div className="bg-[#C1FF00] border-2 border-black p-5 text-black flex flex-col justify-between">
-                    <div className="font-mono text-xs font-bold uppercase tracking-wider">
-                      No. of Benign
-                    </div>
-                    <div className="mt-3 text-5xl font-black font-mono tabular-nums leading-none">
-                      {batchAnalysis.benign_count.toLocaleString()}
-                    </div>
-                    <div className="mt-4 pt-2.5 border-t border-black font-mono text-xs font-bold tabular-nums">
-                      {benignPct}% OF DATASET
-                    </div>
-                  </div>
-                </div>
-
-                {/* Proportional Split Strip */}
-                <div className="space-y-1.5">
-                  <div className="h-4 w-full border-2 border-black bg-[#F2F0E6] flex overflow-hidden">
-                    {batchAnalysis.attack_count > 0 && (
-                      <div
-                        className="h-full bg-[#FF3B30] border-r border-black"
-                        style={{ width: `${attackPct}%` }}
-                      />
-                    )}
-                    {batchAnalysis.benign_count > 0 && (
-                      <div
-                        className="h-full bg-[#C1FF00]"
-                        style={{ width: `${benignPct}%` }}
-                      />
-                    )}
-                  </div>
-                  <div className="flex justify-between font-mono text-[11px] font-bold text-black/80">
-                    <span>ATTACK: {batchAnalysis.attack_count} ({attackPct}%)</span>
-                    <span>BENIGN: {batchAnalysis.benign_count} ({benignPct}%)</span>
-                  </div>
+                <div className="h-3 w-full bg-[#F2F0E6] border border-black">
+                  <div
+                    className="h-full bg-[#4F38FF]"
+                    style={{ width: `${Math.max(2, progress.percent)}%` }}
+                  />
                 </div>
               </div>
+            )}
+          </div>
 
-              {/* Right Card: Highest Attack Type, Count & Forensic Why */}
-              <div className="bg-white border-2 border-black neo-shadow p-6 flex flex-col justify-between gap-4">
-                <div className="flex items-start justify-between gap-3 pb-3 border-b border-dotted border-black">
-                  <div>
-                    <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-black">
-                      Highest Attack Type &amp; Forensic Reason
-                    </h3>
-                    <p className="text-xs text-black/70 mt-0.5">
-                      Dominant Stage 2 threat category, volume, and why it was flagged
-                    </p>
+          {/* Attack/Benign Counts + Highest Attack Type — Strictly rendered AFTER clicking ANALYZE */}
+          {batchAnalysis && (() => {
+            const total = Math.max(batchAnalysis.total_rows, 1);
+            const attackPct = ((batchAnalysis.attack_count / total) * 100).toFixed(1);
+            const benignPct = ((batchAnalysis.benign_count / total) * 100).toFixed(1);
+
+            const sortedAttacks = Object.entries(batchAnalysis.multiclass_distribution).sort(
+              (a, b) => b[1] - a[1]
+            );
+            const highestAttack = sortedAttacks[0] ?? null;
+            const highestAttackName = highestAttack?.[0] ?? null;
+            const highestAttackCount = highestAttack?.[1] ?? 0;
+            const highestAttackShare =
+              batchAnalysis.attack_count > 0
+                ? ((highestAttackCount / batchAnalysis.attack_count) * 100).toFixed(1)
+                : '0.0';
+            const topAttackDrivers = batchAnalysis.global_shap_attack_only.slice(0, 3);
+
+            return (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Left Card: Number of Attack & Benign Flows */}
+                <div className="bg-white border-2 border-black neo-shadow p-6 flex flex-col justify-between gap-5">
+                  <div className="flex items-start justify-between gap-3 pb-3 border-b border-dotted border-black">
+                    <div>
+                      <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-black">
+                        Attack vs Benign Flow Counts
+                      </h3>
+                      <p className="text-xs text-black/70 mt-0.5">
+                        Stage 1 binary detection tally across entire uploaded CSV
+                      </p>
+                    </div>
+                    <span className="font-mono text-xs font-bold bg-[#F2F0E6] border border-black px-2 py-0.5 tabular-nums">
+                      TOTAL: {batchAnalysis.total_rows.toLocaleString()}
+                    </span>
                   </div>
-                  <span className="font-mono text-xs font-bold bg-[#F2F0E6] border border-black px-2 py-0.5 tabular-nums">
-                    {highestAttackName ? `${highestAttackCount} FLOWS` : '0 ATTACKS'}
-                  </span>
-                </div>
 
-                {highestAttackName ? (
-                  <>
-                    <div className="bg-[#4F38FF] border-2 border-black p-4 text-white flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-                      <div>
-                        <div className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#C1FF00]">
-                          Highest Attack Type
-                        </div>
-                        <div className="mt-1 text-2xl sm:text-3xl font-black tracking-tight leading-tight">
-                          {highestAttackName}
-                        </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="bg-[#FF3B30] border-2 border-black p-5 text-black flex flex-col justify-between">
+                      <div className="font-mono text-xs font-bold uppercase tracking-wider">
+                        No. of Attacks
                       </div>
-                      <div className="sm:text-right shrink-0">
-                        <div className="text-3xl sm:text-4xl font-black font-mono tabular-nums leading-none text-[#C1FF00]">
-                          {highestAttackCount.toLocaleString()}
-                        </div>
-                        <div className="mt-1 font-mono text-[11px] font-bold uppercase text-white/90">
-                          {highestAttackShare}% OF ATTACKS
-                        </div>
+                      <div className="mt-3 text-4xl sm:text-5xl font-black font-mono tabular-nums leading-none break-all">
+                        {batchAnalysis.attack_count.toLocaleString()}
+                      </div>
+                      <div className="mt-4 pt-2.5 border-t border-black font-mono text-xs font-bold tabular-nums">
+                        {attackPct}% OF DATASET
                       </div>
                     </div>
 
-                    <div className="bg-[#F2F0E6] border-2 border-black p-4 space-y-2.5">
-                      <div className="font-mono text-xs font-bold uppercase tracking-wider text-black">
-                        Why This Attack Was Flagged
+                    <div className="bg-[#C1FF00] border-2 border-black p-5 text-black flex flex-col justify-between">
+                      <div className="font-mono text-xs font-bold uppercase tracking-wider">
+                        No. of Benign
                       </div>
-                      <p className="text-xs sm:text-sm text-black leading-relaxed">
-                        {getAttackWhyReason(highestAttackName)}
-                      </p>
-                      {topAttackDrivers.length > 0 && (
-                        <div className="pt-2 border-t border-dotted border-black">
-                          <div className="font-mono text-[11px] font-bold uppercase text-black/70 mb-1.5">
-                            Top SHAP Drivers
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {topAttackDrivers.map((d) => (
-                              <span
-                                key={d.feature}
-                                className="font-mono text-[11px] font-bold bg-white border border-black px-2 py-0.5 text-black"
-                              >
-                                {d.feature} ({d.mean_abs_shap.toFixed(2)})
-                              </span>
-                            ))}
-                          </div>
-                        </div>
+                      <div className="mt-3 text-4xl sm:text-5xl font-black font-mono tabular-nums leading-none break-all">
+                        {batchAnalysis.benign_count.toLocaleString()}
+                      </div>
+                      <div className="mt-4 pt-2.5 border-t border-black font-mono text-xs font-bold tabular-nums">
+                        {benignPct}% OF DATASET
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Proportional Split Strip */}
+                  <div className="space-y-1.5">
+                    <div className="h-4 w-full border-2 border-black bg-[#F2F0E6] flex overflow-hidden">
+                      {batchAnalysis.attack_count > 0 && (
+                        <div
+                          className="h-full bg-[#FF3B30] border-r border-black"
+                          style={{ width: `${attackPct}%` }}
+                        />
+                      )}
+                      {batchAnalysis.benign_count > 0 && (
+                        <div
+                          className="h-full bg-[#C1FF00]"
+                          style={{ width: `${benignPct}%` }}
+                        />
                       )}
                     </div>
-                  </>
-                ) : (
-                  <div className="my-auto bg-[#C1FF00] border-2 border-black p-5 text-black space-y-2">
-                    <div className="font-mono text-xs font-bold uppercase tracking-wider">
-                      Highest Attack Type: None (0 Flows)
+                    <div className="flex justify-between font-mono text-[11px] font-bold text-black/80">
+                      <span>
+                        ATTACK: {batchAnalysis.attack_count.toLocaleString()} ({attackPct}%)
+                      </span>
+                      <span>
+                        BENIGN: {batchAnalysis.benign_count.toLocaleString()} ({benignPct}%)
+                      </span>
                     </div>
-                    <p className="text-sm font-medium leading-relaxed">
-                      All {batchAnalysis.total_rows} uploaded flows cleared Stage 1 binary gating as BENIGN traffic with no malicious packet-rate, port-scan, or TCP flag anomalies detected.
-                    </p>
                   </div>
-                )}
-              </div>
-            </div>
-          );
-        })()}
-      </section>
+                </div>
 
-      {/* Stark Black-Bordered Flow Data Table */}
-      <section>
-        <div className="flex items-center justify-between gap-2">
-          <div className="inline-block bg-black text-white font-mono text-xs font-bold uppercase tracking-wider px-3 py-1">
-            Flow Dataframe ({flows.length} Rows)
-          </div>
-          <span className="font-mono text-xs font-bold text-black/75">
-            CLICK ANY ROW FOR ROW-LEVEL VERDICT
-          </span>
-        </div>
+                {/* Right Card: Highest Attack Type, Count & Forensic Why */}
+                <div className="bg-white border-2 border-black neo-shadow p-6 flex flex-col justify-between gap-4">
+                  <div className="flex items-start justify-between gap-3 pb-3 border-b border-dotted border-black">
+                    <div>
+                      <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-black">
+                        Highest Attack Type &amp; Forensic Reason
+                      </h3>
+                      <p className="text-xs text-black/70 mt-0.5">
+                        Dominant Stage 2 threat category, volume, and why it was flagged
+                      </p>
+                    </div>
+                    <span className="font-mono text-xs font-bold bg-[#F2F0E6] border border-black px-2 py-0.5 tabular-nums">
+                      {highestAttackName ? `${highestAttackCount.toLocaleString()} FLOWS` : '0 ATTACKS'}
+                    </span>
+                  </div>
 
-        <div className="bg-white border-2 border-black neo-shadow overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b-2 border-black bg-[#F2F0E6] font-mono text-xs font-bold uppercase">
-                <th className="py-2.5 px-3 border-r border-dotted border-black">Row</th>
-                <th className="py-2.5 px-3 border-r border-dotted border-black">Context</th>
-                {batchAnalysis && (
-                  <th className="py-2.5 px-3 border-r border-dotted border-black">Verdict</th>
-                )}
-                <th className="py-2.5 px-3 text-right border-r border-dotted border-black">Dest Port</th>
-                <th className="py-2.5 px-3 text-right border-r border-dotted border-black">Duration (us)</th>
-                <th className="py-2.5 px-3 text-right border-r border-dotted border-black">Fwd / Bwd</th>
-                <th className="py-2.5 px-3 text-right border-r border-dotted border-black">Pkts/s</th>
-                <th className="py-2.5 px-3 text-right">Bytes/s</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-black font-mono text-xs">
-              {flows.slice(0, 15).map((row) => {
-                const isSelected = row.id === selectedRow;
-                const batchRow = batchVerdictMap.get(row.id);
-                return (
-                  <tr
-                    key={row.id}
-                    onClick={() => onSelectRow(row.id)}
-                    className={`cursor-pointer transition-colors ${
-                      isSelected ? 'bg-[#C1FF00] text-black font-bold' : 'hover:bg-[#F2F0E6] text-black'
-                    }`}
-                  >
-                    <td className="py-2.5 px-3 tabular-nums border-r border-dotted border-black">
-                      #{String(row.id).padStart(2, '0')}
-                    </td>
-                    <td className="py-2.5 px-3 font-sans font-bold whitespace-nowrap border-r border-dotted border-black">
-                      {row.labelHint || `Uploaded Flow #${row.id}`}
-                    </td>
-                    {batchAnalysis && (
-                      <td className="py-2.5 px-3 whitespace-nowrap border-r border-dotted border-black font-bold">
-                        {batchRow?.binary_prediction === 'ATTACK' ? (
-                          <span className="text-[#DC2626]">
-                            ATTACK · {batchRow.threat_category}
-                          </span>
-                        ) : (
-                          <span className="text-black">BENIGN</span>
+                  {highestAttackName ? (
+                    <>
+                      <div className="bg-[#4F38FF] border-2 border-black p-4 text-white flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                        <div>
+                          <div className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#C1FF00]">
+                            Highest Attack Type
+                          </div>
+                          <div className="mt-1 text-2xl sm:text-3xl font-black tracking-tight leading-tight">
+                            {highestAttackName}
+                          </div>
+                        </div>
+                        <div className="sm:text-right shrink-0">
+                          <div className="text-3xl sm:text-4xl font-black font-mono tabular-nums leading-none text-[#C1FF00]">
+                            {highestAttackCount.toLocaleString()}
+                          </div>
+                          <div className="mt-1 font-mono text-[11px] font-bold uppercase text-white/90">
+                            {highestAttackShare}% OF ATTACKS
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="bg-[#F2F0E6] border-2 border-black p-4 space-y-2.5">
+                        <div className="font-mono text-xs font-bold uppercase tracking-wider text-black">
+                          Why This Attack Was Flagged
+                        </div>
+                        <p className="text-xs sm:text-sm text-black leading-relaxed">
+                          {getAttackWhyReason(highestAttackName)}
+                        </p>
+                        {topAttackDrivers.length > 0 && (
+                          <div className="pt-2 border-t border-dotted border-black">
+                            <div className="font-mono text-[11px] font-bold uppercase text-black/70 mb-1.5">
+                              Top SHAP Drivers
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {topAttackDrivers.map((d) => (
+                                <span
+                                  key={d.feature}
+                                  className="font-mono text-[11px] font-bold bg-white border border-black px-2 py-0.5 text-black"
+                                >
+                                  {d.feature} ({d.mean_abs_shap.toFixed(2)})
+                                </span>
+                              ))}
+                            </div>
+                          </div>
                         )}
-                      </td>
-                    )}
-                    <td className="py-2.5 px-3 text-right tabular-nums border-r border-dotted border-black">
-                      {row.features['Destination Port']}
-                    </td>
-                    <td className="py-2.5 px-3 text-right tabular-nums border-r border-dotted border-black">
-                      {row.features['Flow Duration'].toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-3 text-right tabular-nums border-r border-dotted border-black">
-                      {row.features['Total Fwd Packets']}/{row.features['Total Backward Packets']}
-                    </td>
-                    <td className="py-2.5 px-3 text-right tabular-nums border-r border-dotted border-black">
-                      {row.features['Flow Packets/s'].toLocaleString(undefined, { maximumFractionDigits: 1 })}
-                    </td>
-                    <td className="py-2.5 px-3 text-right tabular-nums">
-                      {row.features['Flow Bytes/s'].toLocaleString(undefined, { maximumFractionDigits: 1 })}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {/* Row-Level High-Contrast Verdict Banners */}
-      {isLoading && (
-        <div className="bg-white border-2 border-black p-6 font-mono text-xs font-bold uppercase">
-          Executing row-level two-stage XGBoost inference...
-        </div>
-      )}
-
-      {!isLoading && prediction && selectedRow !== null && (
-        <section className="space-y-4">
-          {prediction.binary_prediction === 'ATTACK' ? (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* High-Contrast Red Error Block with Sharp Corners & Black Text */}
-              <div className="lg:col-span-7 bg-[#FF3B30] border-2 border-black neo-shadow p-6 text-black">
-                <div className="font-mono text-xs font-bold uppercase tracking-wider">
-                  Stage 1 Binary Verdict · Row #{String(selectedRow).padStart(2, '0')}
-                </div>
-                <h2 className="mt-2 text-2xl sm:text-3xl font-black tracking-tight">
-                  ATTACK — Malicious Intrusion Detected
-                </h2>
-                <div className="mt-4 pt-3 border-t border-black font-mono text-xs font-bold tabular-nums flex flex-wrap gap-x-4 gap-y-1">
-                  <span>ATTACK: {(prediction.attack_probability * 100).toFixed(2)}%</span>
-                  <span>·</span>
-                  <span>BENIGN: {(prediction.benign_probability * 100).toFixed(2)}%</span>
-                  <span>·</span>
-                  <span>LATENCY: {prediction.latency_ms} ms</span>
-                </div>
-              </div>
-
-              {/* Adjacent Multiclass Prediction Block */}
-              <div className="lg:col-span-5 bg-[#4F38FF] border-2 border-black neo-shadow p-6 text-white flex flex-col justify-between">
-                <div>
-                  <div className="font-mono text-xs font-bold uppercase tracking-wider text-[#C1FF00]">
-                    Stage 2 Multiclass Classification
-                  </div>
-                  <div className="mt-2 text-3xl font-black tracking-tight">
-                    {prediction.threat_category ?? 'Unclassified'}
-                  </div>
-                  {prediction.threat_confidence !== null && (
-                    <div className="mt-2 font-mono text-xs font-bold tabular-nums">
-                      CONFIDENCE: {(prediction.threat_confidence * 100).toFixed(2)}%
+                      </div>
+                    </>
+                  ) : (
+                    <div className="my-auto bg-[#C1FF00] border-2 border-black p-5 text-black space-y-2">
+                      <div className="font-mono text-xs font-bold uppercase tracking-wider">
+                        Highest Attack Type: None (0 Flows)
+                      </div>
+                      <p className="text-sm font-medium leading-relaxed">
+                        All {batchAnalysis.total_rows.toLocaleString()} uploaded flows cleared Stage 1 binary gating as BENIGN traffic with no malicious packet-rate, port-scan, or TCP flag anomalies detected.
+                      </p>
                     </div>
                   )}
                 </div>
+              </div>
+            );
+          })()}
+        </section>
+      )}
 
-                {prediction.top_class_probabilities.length > 0 && (
-                  <div className="mt-4 pt-3 border-t border-dotted border-white/60 space-y-1 font-mono text-xs">
-                    {prediction.top_class_probabilities.slice(0, 3).map((cls) => (
-                      <div key={cls.label} className="flex justify-between">
-                        <span>{cls.label}</span>
-                        <span className="tabular-nums">{(cls.probability * 100).toFixed(2)}%</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+      {/* Flow Data Table & Row Verdict Banners — Strictly rendered AFTER clicking ANALYZE */}
+      {isAnalyzed && batchAnalysis && (
+        <>
+          <section>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="inline-block bg-black text-white font-mono text-xs font-bold uppercase tracking-wider px-3 py-1">
+                Flow Dataframe ({batchAnalysis.total_rows.toLocaleString()} Total Rows Analyzed
+                {flows.length < batchAnalysis.total_rows
+                  ? ` · Inspecting ${flows.length} Representative Rows`
+                  : ''}
+                )
               </div>
+              <span className="font-mono text-xs font-bold text-black/75">
+                CLICK ANY ROW FOR ROW-LEVEL VERDICT
+              </span>
             </div>
-          ) : (
-            /* Neon Lime Success Block for BENIGN */
-            <div className="bg-[#C1FF00] border-2 border-black neo-shadow p-6 text-black">
-              <div className="font-mono text-xs font-bold uppercase tracking-wider">
-                Stage 1 Binary Verdict · Row #{String(selectedRow).padStart(2, '0')} · Multiclass Skipped
-              </div>
-              <h2 className="mt-2 text-2xl sm:text-3xl font-black tracking-tight">
-                BENIGN — Normal Network Traffic Cleared
-              </h2>
-              <div className="mt-4 pt-3 border-t border-black font-mono text-xs font-bold tabular-nums flex flex-wrap gap-x-4 gap-y-1">
-                <span>BENIGN: {(prediction.benign_probability * 100).toFixed(2)}%</span>
-                <span>·</span>
-                <span>ATTACK: {(prediction.attack_probability * 100).toFixed(2)}%</span>
-                <span>·</span>
-                <span>LATENCY: {prediction.latency_ms} ms</span>
-              </div>
+
+            <div className="bg-white border-2 border-black neo-shadow overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b-2 border-black bg-[#F2F0E6] font-mono text-xs font-bold uppercase">
+                    <th className="py-2.5 px-3 border-r border-dotted border-black">Row</th>
+                    <th className="py-2.5 px-3 border-r border-dotted border-black">Context</th>
+                    <th className="py-2.5 px-3 border-r border-dotted border-black">Verdict</th>
+                    <th className="py-2.5 px-3 text-right border-r border-dotted border-black">Dest Port</th>
+                    <th className="py-2.5 px-3 text-right border-r border-dotted border-black">Duration (us)</th>
+                    <th className="py-2.5 px-3 text-right border-r border-dotted border-black">Fwd / Bwd</th>
+                    <th className="py-2.5 px-3 text-right border-r border-dotted border-black">Pkts/s</th>
+                    <th className="py-2.5 px-3 text-right">Bytes/s</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-black font-mono text-xs">
+                  {visibleFlows.map((row) => {
+                    const isSelected = row.id === selectedRow;
+                    const batchRow = batchVerdictMap.get(row.id);
+                    return (
+                      <tr
+                        key={row.id}
+                        onClick={() => onSelectRow(row.id)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected ? 'bg-[#C1FF00] text-black font-bold' : 'hover:bg-[#F2F0E6] text-black'
+                        }`}
+                      >
+                        <td className="py-2.5 px-3 tabular-nums border-r border-dotted border-black">
+                          #{row.id.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-3 font-sans font-bold whitespace-nowrap border-r border-dotted border-black">
+                          {row.labelHint || `CSV Flow #${row.id.toLocaleString()}`}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap border-r border-dotted border-black font-bold">
+                          {batchRow?.binary_prediction === 'ATTACK' ? (
+                            <span className="text-[#DC2626]">
+                              ATTACK · {batchRow.threat_category}
+                            </span>
+                          ) : (
+                            <span className="text-black">BENIGN</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums border-r border-dotted border-black">
+                          {row.features['Destination Port']}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums border-r border-dotted border-black">
+                          {row.features['Flow Duration'].toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums border-r border-dotted border-black">
+                          {row.features['Total Fwd Packets']}/{row.features['Total Backward Packets']}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums border-r border-dotted border-black">
+                          {row.features['Flow Packets/s'].toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums">
+                          {row.features['Flow Bytes/s'].toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+
+              {totalPages > 1 && (
+                <div className="border-t-2 border-black bg-[#F2F0E6] px-4 py-2.5 flex items-center justify-between font-mono text-xs font-bold">
+                  <span className="tabular-nums">
+                    PAGE {safePage + 1} OF {totalPages}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTablePage((p) => Math.max(0, p - 1))}
+                      disabled={safePage === 0}
+                      className="neo-btn inline-flex items-center gap-1 bg-white text-black px-2.5 py-1 cursor-pointer disabled:opacity-40"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      PREV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTablePage((p) => Math.min(totalPages - 1, p + 1))}
+                      disabled={safePage >= totalPages - 1}
+                      className="neo-btn inline-flex items-center gap-1 bg-white text-black px-2.5 py-1 cursor-pointer disabled:opacity-40"
+                    >
+                      NEXT
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Row-Level High-Contrast Verdict Banners */}
+          {isLoading && (
+            <div className="bg-white border-2 border-black p-6 font-mono text-xs font-bold uppercase">
+              Executing row-level two-stage XGBoost inference...
             </div>
           )}
 
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={onOpenOverview}
-              className="neo-btn inline-flex items-center gap-2 bg-white text-black font-mono text-xs font-bold uppercase px-5 py-3 cursor-pointer"
-            >
-              02 Open Security Overview
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
-        </section>
+          {!isLoading && prediction && selectedRow !== null && (
+            <section className="space-y-4">
+              {prediction.binary_prediction === 'ATTACK' ? (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  <div className="lg:col-span-7 bg-[#FF3B30] border-2 border-black neo-shadow p-6 text-black">
+                    <div className="font-mono text-xs font-bold uppercase tracking-wider">
+                      Stage 1 Binary Verdict · Row #{selectedRow.toLocaleString()}
+                    </div>
+                    <h2 className="mt-2 text-2xl sm:text-3xl font-black tracking-tight">
+                      ATTACK — Malicious Intrusion Detected
+                    </h2>
+                    <div className="mt-4 pt-3 border-t border-black font-mono text-xs font-bold tabular-nums flex flex-wrap gap-x-4 gap-y-1">
+                      <span>ATTACK: {(prediction.attack_probability * 100).toFixed(2)}%</span>
+                      <span>·</span>
+                      <span>BENIGN: {(prediction.benign_probability * 100).toFixed(2)}%</span>
+                      <span>·</span>
+                      <span>LATENCY: {prediction.latency_ms} ms</span>
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-5 bg-[#4F38FF] border-2 border-black neo-shadow p-6 text-white flex flex-col justify-between">
+                    <div>
+                      <div className="font-mono text-xs font-bold uppercase tracking-wider text-[#C1FF00]">
+                        Stage 2 Multiclass Classification
+                      </div>
+                      <div className="mt-2 text-3xl font-black tracking-tight">
+                        {prediction.threat_category ?? 'Unclassified'}
+                      </div>
+                      {prediction.threat_confidence !== null && (
+                        <div className="mt-2 font-mono text-xs font-bold tabular-nums">
+                          CONFIDENCE: {(prediction.threat_confidence * 100).toFixed(2)}%
+                        </div>
+                      )}
+                    </div>
+
+                    {prediction.top_class_probabilities.length > 0 && (
+                      <div className="mt-4 pt-3 border-t border-dotted border-white/60 space-y-1 font-mono text-xs">
+                        {prediction.top_class_probabilities.slice(0, 3).map((cls) => (
+                          <div key={cls.label} className="flex justify-between">
+                            <span>{cls.label}</span>
+                            <span className="tabular-nums">{(cls.probability * 100).toFixed(2)}%</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-[#C1FF00] border-2 border-black neo-shadow p-6 text-black">
+                  <div className="font-mono text-xs font-bold uppercase tracking-wider">
+                    Stage 1 Binary Verdict · Row #{selectedRow.toLocaleString()} · Multiclass Skipped
+                  </div>
+                  <h2 className="mt-2 text-2xl sm:text-3xl font-black tracking-tight">
+                    BENIGN — Normal Network Traffic Cleared
+                  </h2>
+                  <div className="mt-4 pt-3 border-t border-black font-mono text-xs font-bold tabular-nums flex flex-wrap gap-x-4 gap-y-1">
+                    <span>BENIGN: {(prediction.benign_probability * 100).toFixed(2)}%</span>
+                    <span>·</span>
+                    <span>ATTACK: {(prediction.attack_probability * 100).toFixed(2)}%</span>
+                    <span>·</span>
+                    <span>LATENCY: {prediction.latency_ms} ms</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={onOpenOverview}
+                  className="neo-btn inline-flex items-center gap-2 bg-white text-black font-mono text-xs font-bold uppercase px-5 py-3 cursor-pointer"
+                >
+                  02 Open Security Overview
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            </section>
+          )}
+        </>
       )}
     </div>
   );

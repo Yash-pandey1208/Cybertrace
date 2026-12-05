@@ -11,10 +11,9 @@ import { ShapBarChart } from './ShapBarChart';
 interface ExplainabilityViewProps {
   prediction: PredictionResult | null;
   batchAnalysis: BatchAnalysisResult | null;
-  selectedRow: number;
+  selectedRow: number | null;
   flows: FlowRecord[];
   onSelectFlowRow: (rowIdx: number) => void;
-  onAnalyzeDataset: () => void;
   onBackToAnalyze: () => void;
 }
 
@@ -24,14 +23,13 @@ export function ExplainabilityView({
   selectedRow,
   flows,
   onSelectFlowRow,
-  onAnalyzeDataset,
   onBackToAnalyze,
 }: ExplainabilityViewProps) {
   // Default view: Global Analysis (Entire Dataset)
   const [analysisScope, setAnalysisScope] = useState<'global' | 'local'>('global');
   // Unchecked by default -> shows complete dataset & overall dataset SHAP
   const [attackDataOnly, setAttackDataOnly] = useState<boolean>(false);
-  // In Local Analysis dropdown, 'all' = default Whole Dataset SHAP, or specific row index
+  // In dropdown, 'all' = default Whole Dataset SHAP, or specific CSV row index
   const [dropdownSelection, setDropdownSelection] = useState<'all' | number>('all');
   const [topK, setTopK] = useState<number>(10);
 
@@ -61,10 +59,6 @@ export function ExplainabilityView({
 
   const handleToggleAttackOnly = (checked: boolean) => {
     setAttackDataOnly(checked);
-
-    if (!batchAnalysis) {
-      onAnalyzeDataset();
-    }
 
     if (checked && batchAnalysis) {
       const firstAttack = batchAnalysis.row_results.find((r) => r.binary_prediction === 'ATTACK');
@@ -109,18 +103,53 @@ export function ExplainabilityView({
   // Compute Attack-Only summary metadata (rendered ONLY when checkbox is checked)
   const attackOnlyStats = useMemo(() => {
     if (!attackDataOnly || !batchAnalysis) return null;
-    const attackRows = batchAnalysis.row_results.filter((r) => r.binary_prediction === 'ATTACK');
     const categories = Object.entries(batchAnalysis.multiclass_distribution).sort(
       (a, b) => b[1] - a[1]
     );
     return {
-      count: attackRows.length,
+      count: batchAnalysis.attack_count,
       total: batchAnalysis.total_rows,
       topCategory: categories[0]?.[0] ?? 'None',
       topDriver: batchAnalysis.global_shap_attack_only[0]?.feature ?? '—',
     };
   }, [attackDataOnly, batchAnalysis]);
 
+  // Strict empty state when no dataset has been uploaded and analyzed yet
+  if (!batchAnalysis) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <div className="inline-block bg-black text-[#C1FF00] font-mono text-xs font-bold uppercase tracking-wider px-3 py-1">
+            03 Explainability
+          </div>
+
+          <div className="bg-white border-2 border-black neo-shadow p-6 sm:p-8">
+            <div className="border-l-[3px] border-[#EF4444] pl-5">
+              <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight text-black">
+                Explainable AI — SHAP analysis
+              </h1>
+              <p className="mt-2 text-sm sm:text-base text-black/80 max-w-2xl">
+                Upload a CSV dataset and click ANALYZE on 01 Analyze Traffic to compute global and row-level SHAP feature importances.
+              </p>
+            </div>
+
+            <div className="mt-6">
+              <button
+                type="button"
+                onClick={onBackToAnalyze}
+                className="neo-btn inline-flex items-center gap-2 bg-[#C1FF00] text-black font-mono text-xs font-bold uppercase tracking-wider px-5 py-3 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Go to 01 Analyze Traffic
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const fullScopedRowCount = attackDataOnly ? batchAnalysis.attack_count : batchAnalysis.total_rows;
   const isShowingRowLevelChart = analysisScope === 'local' && effectiveDropdownSelection !== 'all';
 
   return (
@@ -152,10 +181,9 @@ export function ExplainabilityView({
         </div>
       </div>
 
-      {/* Clean, Aligned Controls Bar (Zero awkward wrapping or beige gaps) */}
+      {/* Clean, Aligned Controls Bar */}
       <section className="bg-white border-2 border-black neo-shadow p-5 space-y-4">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
-          {/* Global vs Local Analysis Switch — Clean 2-column grid, never splits weirdly */}
           <div
             className="grid grid-cols-1 sm:grid-cols-2 border-2 border-black bg-white shrink-0"
             role="radiogroup"
@@ -189,7 +217,6 @@ export function ExplainabilityView({
             </button>
           </div>
 
-          {/* Right Controls: Show Attack Data Only Checkbox + Row Selector (Defaults to Whole Dataset) */}
           <div className="flex flex-col sm:flex-row sm:items-center gap-3">
             <label
               className={`inline-flex items-center gap-2.5 border-2 border-black px-3.5 py-2 cursor-pointer select-none transition-colors shrink-0 ${
@@ -215,10 +242,10 @@ export function ExplainabilityView({
             >
               <option value="all">
                 {attackDataOnly
-                  ? `WHOLE DATASET — ATTACK ROWS ONLY (${filteredFlows.length})`
-                  : `WHOLE DATASET — OVERALL SHAP (${filteredFlows.length} FLOWS)`}
+                  ? `WHOLE DATASET — ATTACK ROWS ONLY (${fullScopedRowCount.toLocaleString()})`
+                  : `WHOLE DATASET — OVERALL SHAP (${fullScopedRowCount.toLocaleString()} FLOWS)`}
               </option>
-              {filteredFlows.slice(0, 30).map((f) => {
+              {filteredFlows.slice(0, 40).map((f) => {
                 const rowSum = batchRowMap.get(f.id);
                 const suffix = rowSum?.threat_category
                   ? ` [${rowSum.threat_category}]`
@@ -227,7 +254,7 @@ export function ExplainabilityView({
                     : '';
                 return (
                   <option key={f.id} value={String(f.id)}>
-                    ROW #{String(f.id).padStart(2, '0')} · Port {f.features['Destination Port']}
+                    ROW #{f.id.toLocaleString()} · Port {f.features['Destination Port']}
                     {suffix}
                   </option>
                 );
@@ -247,7 +274,9 @@ export function ExplainabilityView({
                 Attack-Only Filter Active
               </div>
               <p className="mt-1 text-sm font-bold">
-                Isolating {attackOnlyStats.count} ATTACK flows out of {attackOnlyStats.total} total records · Dominant threat: {attackOnlyStats.topCategory} · Primary attack SHAP driver: {attackOnlyStats.topDriver}
+                Isolating {attackOnlyStats.count.toLocaleString()} ATTACK flows out of{' '}
+                {attackOnlyStats.total.toLocaleString()} total records · Dominant threat:{' '}
+                {attackOnlyStats.topCategory} · Primary attack SHAP driver: {attackOnlyStats.topDriver}
               </p>
             </div>
           </div>
@@ -261,38 +290,19 @@ export function ExplainabilityView({
         </section>
       )}
 
-      {/* Main SHAP Visualization:
-          - Global Analysis -> Overall Dataset SHAP (or Attack-Only SHAP when checked)
-          - Local Analysis with 'all' selected (default) -> Overall Dataset SHAP
-          - Local Analysis with specific row selected -> Live Row-Level Signed SHAP Bar Chart */}
+      {/* Main SHAP Visualization */}
       {!isShowingRowLevelChart ? (
-        !batchAnalysis ? (
-          <div className="bg-white border-2 border-dotted border-black p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="font-mono text-xs font-bold text-black">
-              Dataset batch analysis has not been executed yet. Run batch analysis to aggregate Global SHAP values.
-            </div>
-            <button
-              type="button"
-              onClick={onAnalyzeDataset}
-              className="neo-btn bg-[#C1FF00] text-black font-mono text-xs font-bold uppercase px-4 py-2.5 cursor-pointer whitespace-nowrap"
-            >
-              Analyze Dataset
-            </button>
-          </div>
-        ) : (
-          <GlobalShapBarChart
-            features={activeGlobalShap}
-            attackOnly={attackDataOnly}
-            recordCount={filteredFlows.length}
-          />
-        )
-      ) : !prediction ? (
+        <GlobalShapBarChart
+          features={activeGlobalShap}
+          attackOnly={attackDataOnly}
+          recordCount={fullScopedRowCount}
+        />
+      ) : !prediction || selectedRow === null ? (
         <div className="bg-white border-2 border-dotted border-black p-8 font-mono text-xs font-bold text-black">
           Select a row from the dropdown or table below to inspect Local SHAP feature impacts.
         </div>
       ) : (
         <>
-          {/* Local Row Verdict Summary Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-3 border-2 border-black bg-white">
             <div
               className={`p-4 border-b sm:border-b-0 sm:border-r border-black ${
@@ -302,7 +312,7 @@ export function ExplainabilityView({
               }`}
             >
               <div className="font-mono text-[11px] font-bold uppercase">
-                Row #{String(selectedRow).padStart(2, '0')} Verdict
+                Row #{selectedRow.toLocaleString()} Verdict
               </div>
               <div className="mt-1 text-xl font-extrabold">{prediction.binary_prediction}</div>
             </div>
@@ -337,7 +347,8 @@ export function ExplainabilityView({
       <section>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div className="inline-block bg-black text-white font-mono text-xs font-bold uppercase tracking-wider px-3 py-1">
-            Explained Records ({filteredFlows.length} {attackDataOnly ? 'Attack Rows Only' : 'Complete Dataset'})
+            Explained Records ({fullScopedRowCount.toLocaleString()}{' '}
+            {attackDataOnly ? 'Attack Rows Only' : 'Complete Dataset'})
           </div>
           <span className="font-mono text-xs font-bold text-black/75">
             CLICK ANY RECORD TO INSPECT ITS LOCAL SHAP
@@ -365,7 +376,7 @@ export function ExplainabilityView({
                   </td>
                 </tr>
               ) : (
-                filteredFlows.slice(0, 25).map((row) => {
+                filteredFlows.slice(0, 30).map((row) => {
                   const summary = batchRowMap.get(row.id);
                   const isActiveRow = isShowingRowLevelChart && row.id === selectedRow;
                   return (
@@ -381,7 +392,7 @@ export function ExplainabilityView({
                       }`}
                     >
                       <td className="py-2.5 px-3 tabular-nums border-r border-dotted border-black">
-                        #{String(row.id).padStart(2, '0')}
+                        #{row.id.toLocaleString()}
                       </td>
                       <td className="py-2.5 px-3 border-r border-dotted border-black font-bold">
                         {summary?.binary_prediction === 'ATTACK' ? (
